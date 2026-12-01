@@ -5,11 +5,11 @@
 //! [`SUBMIT_TOOL`]. Budget, wall-clock time, duplicate calls and result size are
 //! enforced here rather than trusted to the prompt (spec §6.1, §6.3).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use adk_rust::FunctionResponseData;
 use adk_rust::prelude::{Content, Llm, LlmRequest, Part};
+use adk_rust::{FunctionResponseData, ToolDeclarations};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -402,8 +402,8 @@ fn declared_tool_names(drilldown: &dyn Drilldown) -> Vec<String> {
         .collect()
 }
 
-fn tool_map(drilldown: &dyn Drilldown) -> HashMap<String, Value> {
-    let mut tools = HashMap::new();
+fn tool_map(drilldown: &dyn Drilldown) -> ToolDeclarations {
+    let mut tools = ToolDeclarations::new();
     for declaration in drilldown.tool_declarations() {
         if let Some(name) = declaration.get("name").and_then(Value::as_str) {
             tools.insert(name.to_string(), declaration);
