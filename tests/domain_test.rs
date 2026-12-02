@@ -1,5 +1,6 @@
 use doggy_dns_console::domain::{
-    FailureFilter, MAX_BUCKET_MINUTES, Overview, Range, Window, host_filter,
+    AnswerRecord, CacheFlush, CacheFlushResult, FailureFilter, FlushStrategy, MAX_BUCKET_MINUTES,
+    Overview, Range, RefreshedName, Window, XdpPurge, host_filter,
 };
 
 #[test]
@@ -229,4 +230,116 @@ fn bucket_math_survives_a_bracket_that_never_went_through_checked() {
     assert_eq!(hostile.bucket_minutes(), MAX_BUCKET_MINUTES);
     assert_eq!(hostile.rate_window_minutes(), MAX_BUCKET_MINUTES);
     assert_eq!(hostile.step_seconds(), u64::from(MAX_BUCKET_MINUTES) * 60);
+}
+
+#[test]
+fn flush_requires_exactly_one_of_names_and_all() {
+    // neither
+    assert!(CacheFlush::from_parts(None, None, None, None).is_err());
+    assert!(CacheFlush::from_parts(None, Some(false), None, None).is_err());
+    // both
+    let error = CacheFlush::from_parts(
+        Some(vec!["a.example.com".to_string()]),
+        Some(true),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("not both"), "{error}");
+}
+
+#[test]
+fn flush_all_rejects_the_shapes_it_cannot_honour() {
+    let error =
+        CacheFlush::from_parts(None, Some(true), None, Some(FlushStrategy::Refresh)).unwrap_err();
+    assert!(error.contains("refresh"), "{error}");
+
+    let error =
+        CacheFlush::from_parts(None, Some(true), Some(vec!["A".to_string()]), None).unwrap_err();
+    assert!(
+        error.contains("record_types") || error.contains("record types"),
+        "{error}"
+    );
+}
+
+#[test]
+fn flush_names_rejects_empty_payloads() {
+    let error = CacheFlush::from_parts(Some(vec![]), None, None, None).unwrap_err();
+    assert!(error.contains("names"), "{error}");
+
+    let error = CacheFlush::from_parts(
+        Some(vec!["a.example.com".to_string()]),
+        None,
+        Some(vec![]),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("record"), "{error}");
+}
+
+#[test]
+fn flush_defaults_to_clear_and_keeps_record_types_optional() {
+    assert_eq!(
+        CacheFlush::from_parts(Some(vec!["a.example.com".to_string()]), None, None, None).unwrap(),
+        CacheFlush::Names {
+            names: vec!["a.example.com".to_string()],
+            record_types: None,
+            strategy: FlushStrategy::Clear,
+        }
+    );
+}
+
+#[test]
+fn flush_strategy_crosses_the_wire_in_snake_case() {
+    assert_eq!(
+        serde_json::to_string(&FlushStrategy::Refresh).unwrap(),
+        "\"refresh\""
+    );
+    assert_eq!(
+        serde_json::from_str::<FlushStrategy>("\"clear\"").unwrap(),
+        FlushStrategy::Clear
+    );
+    assert!(serde_json::from_str::<FlushStrategy>("\"RELOAD\"").is_err());
+}
+
+#[test]
+fn flush_result_serialises_camel_case_for_the_ui() {
+    let result = CacheFlushResult {
+        strategy: FlushStrategy::Refresh,
+        record_types: vec!["A".to_string()],
+        xdp: None,
+        resolvers: vec!["native".to_string()],
+        refreshed: vec![RefreshedName {
+            name: "a.example.com".to_string(),
+            record_type: "A".to_string(),
+            status: "NOERROR".to_string(),
+            answers: 1,
+            records: vec![AnswerRecord {
+                name: "a.example.com".to_string(),
+                record_type: "A".to_string(),
+                ttl: 60,
+                data: "192.0.2.10".to_string(),
+            }],
+        }],
+    };
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["strategy"], "refresh");
+    assert_eq!(value["recordTypes"][0], "A");
+    assert!(value["xdp"].is_null());
+    assert_eq!(value["refreshed"][0]["recordType"], "A");
+    assert_eq!(value["refreshed"][0]["status"], "NOERROR");
+    assert_eq!(value["refreshed"][0]["records"][0]["data"], "192.0.2.10");
+    assert_eq!(value["refreshed"][0]["records"][0]["ttl"], 60);
+
+    let cleared = CacheFlushResult {
+        strategy: FlushStrategy::Clear,
+        record_types: vec![],
+        xdp: Some(XdpPurge {
+            entries_removed: 12,
+        }),
+        resolvers: vec![],
+        refreshed: vec![],
+    };
+    let value = serde_json::to_value(&cleared).unwrap();
+    assert_eq!(value["xdp"]["entriesRemoved"], 12);
 }

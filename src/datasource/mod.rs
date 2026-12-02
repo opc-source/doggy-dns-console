@@ -4,9 +4,9 @@ pub mod mcp;
 pub mod openobserve;
 
 use crate::domain::{
-    FailureDetail, FailureFilter, FailureGroup, Instance, InstanceDetail, InstanceIdentity,
-    LogLevelChange, LogLevelState, MatchQuality, MatchedInstance, Overview, Range, SeenInstance,
-    Window, WindowMetrics,
+    CacheFlush, CacheFlushResult, FailureDetail, FailureFilter, FailureGroup, Instance,
+    InstanceDetail, InstanceIdentity, LogLevelChange, LogLevelState, MatchQuality, MatchedInstance,
+    Overview, Range, SeenInstance, Window, WindowMetrics,
 };
 use crate::error::DataError;
 use async_trait::async_trait;
@@ -138,4 +138,10 @@ pub trait InstanceControl: Send + Sync {
         id: &str,
         change: LogLevelChange,
     ) -> Result<LogLevelState, DataError>;
+
+    /// Purge the instance's response caches (XDP entries and forward/native
+    /// resolver caches), by name or entirely. `id` must be the exact instance
+    /// id, as for [`InstanceControl::set_log_level`].
+    async fn flush_cache(&self, id: &str, flush: CacheFlush)
+    -> Result<CacheFlushResult, DataError>;
 }

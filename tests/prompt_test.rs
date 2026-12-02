@@ -35,3 +35,23 @@ fn prompt_limits_writes_to_the_explicit_log_level_control() {
     assert!(SYSTEM_PROMPT.contains("MCP_TOKEN"));
     assert!(SYSTEM_PROMPT.contains("精确 id"));
 }
+
+#[test]
+fn prompt_governs_the_flush_write_too() {
+    assert!(SYSTEM_PROMPT.contains("flush_instance_cache"));
+    assert!(
+        SYSTEM_PROMPT.contains("names 或 all"),
+        "the exclusivity must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("refresh 只能配 names"),
+        "refresh's names requirement must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("响应缓存"),
+        "the write surface must name the cache flush"
+    );
+    // Two named writes, still no general grant.
+    assert!(SYSTEM_PROMPT.contains("除此之外"));
+    assert!(SYSTEM_PROMPT.contains("不改配置"));
+}

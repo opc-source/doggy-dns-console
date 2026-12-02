@@ -3,7 +3,8 @@
 An AI-first operations console for [doggy-dns](../doggy-dns). The dashboard reads
 OpenObserve REST; the copilot uses OpenObserve MCP (allowlisted read-only tools) and the
 doggy-dns instance MCP. The console stays read-only until `MCP_TOKEN` is set — that token also
-unlocks runtime log-level control. No login: bind it to loopback by default.
+unlocks runtime log-level control and response-cache flushes. No login: bind it to loopback by
+default.
 
 ## Quick start (no external services)
 
@@ -17,7 +18,8 @@ cd doggy-dns-ui && bun install && bun run dev
 ```
 
 `CONSOLE_DEMO=1` uses built-in fixtures and a scripted model, so the overview, failure drawer,
-the runtime log-level panel (simulated in-process) and one AI turn work without OpenObserve,
+the runtime log-level panel and the response-cache flush (both simulated in-process) and one AI
+turn work without OpenObserve,
 doggy-dns, or an API key. The production build can be served by the Rust binary:
 
 ```bash
@@ -40,19 +42,22 @@ cd .. && CONSOLE_DEMO=1 cargo run
    address; if the control plane binds a different interface, list that node in
    `MCP_ENDPOINTS` instead. Set `MCP_TOKEN` to the control-plane token. The same
    token is the write switch: with it the console may change each node's runtime
-   log filters; without it the console is read-only.
+   log filters and flush its response caches; without it the console is read-only.
 5. Optional: set `MCP_ENDPOINTS` (comma separated) to probe extra or
    misconfigured nodes that never reach OpenObserve.
 6. `cargo run`.
 
-The console consumes all five control-plane tools: the read-only `get_status`, `list_plugins`,
-`get_config` and `get_runtime_status`, plus `set_log_level` when `MCP_TOKEN` is set. The instance
+The console consumes all six control-plane tools: the read-only `get_status`, `list_plugins`,
+`get_config` and `get_runtime_status`, plus `set_log_level` and `flush_cache` when `MCP_TOKEN` is
+set. The instance
 drawer shows pid/status, plugins, the redacted TOML (with the masked keys listed), live signals
 such as Nacos cache size/push freshness and XDP attachment, and the current `stdout`/`otlp` log
 filters. With the token it can apply EnvFilter-style directives or reset them; the change is
-non-destructive, idempotent, affects both outputs and does not survive a restart. Without the
+non-destructive, idempotent, affects both outputs and does not survive a restart. The drawer can
+also purge cached answers by zone name (clear or refresh) or entirely, reporting the per-layer
+outcome. Without the
 token `POST /api/instances/{id}/log-level` answers `503 not_configured`, the drawer says so, and
-the Copilot does not register `set_instance_log_level`.
+the Copilot does not register `set_instance_log_level` or `flush_instance_cache`.
 `MCP_TOKEN` is sent as a bearer token to every probed
 endpoint — static and discovered alike — so anyone able to publish metrics for this OpenObserve
 org can make the console present that token to an address of their choosing; keep the metric
@@ -84,6 +89,7 @@ Evidence never depends on the model; analysis never blocks the evidence view.
 GET /api/overview?from=&to=&windowMinutes=
 GET /api/instances/{id}?from=&to=&windowMinutes=
 POST /api/instances/{id}/log-level
+POST /api/instances/{id}/flush-cache
 ```
 
 Both bind the same `RangeQuery` struct (`windowMinutes`, `from`, `to`, epoch
@@ -106,6 +112,18 @@ when a known instance's control endpoint is unreachable or the control call othe
 Control transport detail (endpoint and upstream body) is logged in the console, not returned to
 the caller or model. The instance detail carries `controlEnabled` so the drawer only renders the
 editor on a console that may write.
+
+`POST /api/instances/{id}/flush-cache` takes exactly one of `{"names": ["a.example.com"], ...}`
+or `{"all": true}`. `names` accepts `recordTypes` (defaults to A, AAAA on the
+node) and `strategy`: `clear` (default) drops entries; `refresh` re-resolves every (name, type)
+through the server and requires `names`, so it never combines with `all` or a full flush. The
+answer reports what each layer did: `{"strategy", "recordTypes", "xdp":
+{"entriesRemoved": n} | null, "resolvers": [...], "refreshed":
+[{"name", "recordType", "status", "answers", "records": [{"name", "recordType", "ttl", "data"}]}]}`
+— `xdp` is `null` when that layer did not run, and each refreshed row carries the RFC
+status mnemonic (NOERROR/NODATA/NXDOMAIN/SERVFAIL/…) with the records it resolved to.
+`{id}` and the same error codes apply as for
+log-level; a node-side rejection arrives as `400` with the control plane's own message.
 
 `p95` is the worst bucket inside the bracket, not the last point (the telemetry
 layer takes `max` over the sampled series). The trend and p95 queries share one
@@ -378,9 +396,11 @@ backend and the Vite dev server automatically.
 
 ## Boundaries
 
-- Read-mostly: the only write is `set_log_level` (runtime log filters), and only when
-  `MCP_TOKEN` is set. No config writes, DNS mutations, restarts or alert management.
-- Tool failures: a failed `set_instance_log_level` is returned to the model with a
+- Read-mostly: the writes are `set_log_level` (runtime log filters) and `flush_cache`
+  (response-cache purge/refresh), and only when `MCP_TOKEN` is set. No config writes,
+  DNS mutations, restarts or alert management.
+- Tool failures: a failed control write (`set_instance_log_level`,
+  `flush_instance_cache`) is returned to the model with a
   bounded, endpoint-free reason and rendered as an open error card in the Copilot panel;
   the transport detail (endpoint and upstream body) stays in the console log. Raw
   OpenObserve tool messages keep ADK's default withholding.

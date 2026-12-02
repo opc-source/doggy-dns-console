@@ -114,6 +114,34 @@ test('the instance drawer applies and resets the runtime log level', async ({ pa
   await expect(stdout).toHaveText('info')
 })
 
+test('the instance drawer flushes the response cache', async ({ page }) => {
+  await page.goto('/instances?windowMinutes=60')
+  await page.getByRole('button', { name: /^dns-node-1\b/ }).click()
+
+  await page.getByTestId('flush-names-input').fill('a.example.com')
+  await page.getByTestId('flush-strategy').selectOption('refresh')
+  await page.getByTestId('flush-names').click()
+  const result = page.getByTestId('flush-result')
+  // A refresh deletes nothing: the xdp count stays an em dash and the name
+  // comes back once per default record type (A, AAAA).
+  await expect(result).toContainText('refresh')
+  await expect(result).toContainText('xdp −—')
+  await expect(result).toContainText('refreshed 2')
+  // Each refreshed row names its resolution status and the record it resolved
+  // to, so an operator sees the fresh answer, not just a count.
+  const rows = page.getByTestId('flush-refreshed-row')
+  await expect(rows).toHaveCount(2)
+  await expect(rows.first()).toContainText('NOERROR')
+  await expect(rows.first()).toContainText('192.0.2.10')
+  await expect(rows.nth(1)).toContainText('2001:db8::10')
+
+  await page.getByTestId('flush-all').click()
+  await expect(result).toContainText('clear')
+  // The full flush reports xdp as a number, not the em dash that means the
+  // layer did not run (the refresh before it deleted nothing).
+  await expect(result).toContainText(/xdp −\d+/)
+})
+
 // D8 splits the two directions of the same rule, so each case gets its own
 // 20s window (and its own timeout budget): a relative bracket must keep
 // re-anchoring every 15s, an absolute one must stop asking entirely.

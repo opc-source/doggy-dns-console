@@ -2,15 +2,18 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use doggy_dns_console::agent::tools::{
-    self, FailureArgs, InstanceArgs, InstanceLogLevelArgs, OverviewArgs, TraceArgs,
+    self, FailureArgs, InstanceArgs, InstanceCacheFlushArgs, InstanceLogLevelArgs, OverviewArgs,
+    TraceArgs,
 };
 use doggy_dns_console::datasource::fixture::FixtureSource;
 use doggy_dns_console::datasource::{FixedClock, InstanceSource, TelemetrySource};
 use doggy_dns_console::domain::{
-    FailureDetail, FailureFilter, FailureGroup, Overview, Range, SeenInstance, Window,
+    FailureDetail, FailureFilter, FailureGroup, FlushStrategy, Overview, Range, SeenInstance,
+    Window,
 };
 use doggy_dns_console::error::DataError;
 use doggy_dns_console::service::ConsoleService;
+use serde_json::json;
 
 fn fixture_service() -> ConsoleService {
     let clock = Arc::new(FixedClock(1_761_436_800_000));
@@ -39,6 +42,12 @@ async fn get_overview_tool_returns_service_payload() {
             .iter()
             .all(|tool| tool.name() != "set_instance_log_level"),
         "a console without a control handle must not advertise the write tool"
+    );
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool.name() != "flush_instance_cache"),
+        "a console without a control handle must not advertise the flush tool"
     );
     let value = tools::get_overview(
         &service,
@@ -519,7 +528,7 @@ async fn set_instance_log_level_rejects_both_and_neither() {
 async fn set_instance_log_level_tool_is_registered_as_a_write() {
     let service = fixture_service_with_control();
     let tools = tools::build_tools(Arc::new(service));
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let tool = tools
         .iter()
         .find(|tool| tool.name() == "set_instance_log_level")
@@ -530,5 +539,112 @@ async fn set_instance_log_level_tool_is_registered_as_a_write() {
         tool.description().contains("not the host"),
         "the tool must tell the model to pass the exact id: {}",
         tool.description()
+    );
+}
+
+#[tokio::test]
+async fn flush_instance_cache_tool_clears_and_refreshes() {
+    let service = fixture_service_with_control();
+    let cleared = tools::flush_instance_cache(
+        &service,
+        InstanceCacheFlushArgs {
+            instance_id: "dns-node-1".to_string(),
+            names: Some(vec!["a.example.com".to_string()]),
+            all: None,
+            record_types: Some(vec!["A".to_string()]),
+            strategy: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared["strategy"], "clear");
+    assert_eq!(cleared["recordTypes"], json!(["A"]));
+    assert!(cleared["xdp"]["entriesRemoved"].as_u64().unwrap() >= 1);
+
+    let refreshed = tools::flush_instance_cache(
+        &service,
+        InstanceCacheFlushArgs {
+            instance_id: "dns-node-1".to_string(),
+            names: Some(vec!["a.example.com".to_string()]),
+            all: None,
+            record_types: Some(vec!["A".to_string()]),
+            strategy: Some(FlushStrategy::Refresh),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(refreshed["xdp"].is_null());
+    assert_eq!(refreshed["refreshed"][0]["status"], "NOERROR");
+    assert_eq!(
+        refreshed["refreshed"][0]["records"][0]["data"],
+        "192.0.2.10"
+    );
+
+    let all = tools::flush_instance_cache(
+        &service,
+        InstanceCacheFlushArgs {
+            instance_id: "dns-node-1".to_string(),
+            names: None,
+            all: Some(true),
+            record_types: None,
+            strategy: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(all["recordTypes"], json!([]));
+}
+
+#[tokio::test]
+async fn flush_instance_cache_rejects_unsupported_shapes() {
+    let service = fixture_service_with_control();
+    for (names, all, record_types, strategy) in [
+        (
+            Some(vec!["a.example.com".to_string()]),
+            Some(true),
+            None,
+            None,
+        ),
+        (None, None, None, None),
+        (None, Some(true), None, Some(FlushStrategy::Refresh)),
+        (Some(vec![]), None, None, None),
+    ] {
+        let error = tools::flush_instance_cache(
+            &service,
+            InstanceCacheFlushArgs {
+                instance_id: "dns-node-1".to_string(),
+                names,
+                all,
+                record_types,
+                strategy,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, DataError::Invalid(_)),
+            "expected a rejection, got {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn flush_instance_cache_tool_is_registered_as_a_write() {
+    let service = fixture_service_with_control();
+    let tools = tools::build_tools(Arc::new(service));
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name() == "flush_instance_cache")
+        .expect("flush_instance_cache is registered");
+    assert!(!tool.is_read_only(), "a flush changes runtime state");
+    assert!(!tool.is_concurrency_safe(), "writes must run one at a time");
+    let description = tool.description();
+    assert!(
+        description.contains("names or all"),
+        "the tool must state the exclusivity: {description}"
+    );
+    assert!(
+        description.contains("not the host"),
+        "the tool must demand the exact id: {description}"
     );
 }
