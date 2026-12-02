@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::domain::{FailureFilter, LogLevelChange, Range, host_filter};
+use crate::domain::{CacheFlush, FailureFilter, FlushStrategy, LogLevelChange, Range, host_filter};
 use crate::error::DataError;
 use crate::service::ConsoleService;
 
@@ -85,6 +85,22 @@ pub struct InstanceLogLevelArgs {
     pub reset: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceCacheFlushArgs {
+    pub instance_id: String,
+    /// Zone names to purge; exactly one of `names` and `all` is required.
+    pub names: Option<Vec<String>>,
+    /// Purge every entry in every cache layer; mutually exclusive with `names`.
+    pub all: Option<bool>,
+    /// Record types to touch, e.g. `A`, `AAAA`, `CNAME`; defaults to A and
+    /// AAAA and is only valid with `names`.
+    pub record_types: Option<Vec<String>>,
+    /// `clear` (default) drops entries; `refresh` re-resolves the names and
+    /// overwrites the cached answers; requires `names`.
+    pub strategy: Option<FlushStrategy>,
+}
+
 pub struct ConsoleTools {
     pub service: Arc<ConsoleService>,
 }
@@ -156,6 +172,16 @@ pub async fn set_instance_log_level(
         LogLevelChange::from_parts(args.directives, args.reset).map_err(DataError::Invalid)?;
     let state = service.set_log_level(&args.instance_id, change).await?;
     serde_json::to_value(state).map_err(|error| DataError::Invalid(error.to_string()))
+}
+
+pub async fn flush_instance_cache(
+    service: &ConsoleService,
+    args: InstanceCacheFlushArgs,
+) -> Result<Value, DataError> {
+    let flush = CacheFlush::from_parts(args.names, args.all, args.record_types, args.strategy)
+        .map_err(DataError::Invalid)?;
+    let result = service.flush_cache(&args.instance_id, flush).await?;
+    serde_json::to_value(result).map_err(|error| DataError::Invalid(error.to_string()))
 }
 
 pub fn build_tools(service: Arc<ConsoleService>) -> Vec<Arc<dyn Tool>> {
@@ -231,6 +257,17 @@ pub fn build_tools(service: Arc<ConsoleService>) -> Vec<Arc<dyn Tool>> {
             .with_read_only(false)
             .with_concurrency_safe(false),
         ));
+        tools.push(Arc::new(
+            StatefulTool::new(
+                "flush_instance_cache",
+                "Purge one doggy-dns instance's DNS response caches (XDP entries and forward/native resolver caches). Call only when the operator explicitly asks to flush or refresh cached answers. instanceId must be the exact id reported by list_instances or get_instance_detail (for example \"host-pid\"), not the host. Pass exactly one of names or all, never both, never neither: names lists the zones to purge; all=true purges every entry in every layer. strategy=clear (default) drops entries; strategy=refresh re-resolves every (name, type) through the server so fresh answers are cached, and therefore requires names; refresh leaves a name's old entry in place when re-resolution fails, and each name's resolution comes back in `refreshed` with its `status` (NOERROR, NODATA, NXDOMAIN, SERVFAIL, ...), an `answers` count and the `records` (data + ttl) it resolved to. record_types defaults to A, AAAA and is only valid with names. The answer reports xdp.entriesRemoved (null when the xdp layer did not run), the flushed resolver labels and the refreshed rows; restate those numbers and statuses, do not claim the cache is empty beyond what they show.",
+                state.clone(),
+                tool_flush_instance_cache,
+            )
+            .with_parameters_schema::<InstanceCacheFlushArgs>()
+            .with_read_only(false)
+            .with_concurrency_safe(false),
+        ));
     }
     tools
 }
@@ -290,6 +327,17 @@ async fn tool_set_instance_log_level(
 ) -> Result<Value, AdkError> {
     let args = parse(args)?;
     set_instance_log_level(&state.service, args)
+        .await
+        .map_err(to_adk)
+}
+
+async fn tool_flush_instance_cache(
+    state: Arc<ConsoleTools>,
+    _ctx: Arc<dyn ToolContext>,
+    args: Value,
+) -> Result<Value, AdkError> {
+    let args = parse(args)?;
+    flush_instance_cache(&state.service, args)
         .await
         .map_err(to_adk)
 }

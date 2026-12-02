@@ -13,7 +13,10 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 use serde_json::{Value, json};
 
 use crate::datasource::InstanceSource;
-use crate::domain::{Instance, InstanceDetail, LogLevelChange, LogLevelState, PluginInfo};
+use crate::domain::{
+    AnswerRecord, CacheFlush, CacheFlushResult, FlushStrategy, Instance, InstanceDetail,
+    LogLevelChange, LogLevelState, PluginInfo, RefreshedName, XdpPurge,
+};
 use crate::error::DataError;
 
 type McpClient = RunningService<RoleClient, ClientConfig>;
@@ -468,6 +471,39 @@ impl McpInstanceSource {
             DataError::Control("mcp set_log_level returned an unexpected body".to_string())
         })
     }
+
+    pub async fn flush_cache_at(
+        &self,
+        probes: &[Probe],
+        id: &str,
+        flush: CacheFlush,
+    ) -> Result<CacheFlushResult, DataError> {
+        let probe = self.control_endpoint(probes, id).await?;
+        let args = match &flush {
+            CacheFlush::All => json!({ "all": true }),
+            CacheFlush::Names {
+                names,
+                record_types,
+                strategy,
+            } => {
+                let mut args = json!({ "names": names });
+                if let Some(record_types) = record_types {
+                    args["record_types"] = json!(record_types);
+                }
+                if *strategy == FlushStrategy::Refresh {
+                    args["strategy"] = json!("refresh");
+                }
+                args
+            }
+        };
+        let body = self
+            .transport
+            .call_control(&probe.endpoint, "flush_cache", args)
+            .await?;
+        flush_result_from_value(&body).ok_or_else(|| {
+            DataError::Control("mcp flush_cache returned an unexpected body".to_string())
+        })
+    }
 }
 
 #[async_trait]
@@ -558,6 +594,57 @@ fn string_array(value: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Parses the `flush_cache` outcome body, which the control plane emits in
+/// snake_case. A body missing any outcome field is malformed, not an empty
+/// flush: only an explicit `null` reads as "the xdp layer did not run".
+fn flush_result_from_value(value: &Value) -> Option<CacheFlushResult> {
+    let strategy = match value.get("strategy").and_then(Value::as_str)? {
+        "clear" => FlushStrategy::Clear,
+        "refresh" => FlushStrategy::Refresh,
+        _ => return None,
+    };
+    let xdp = match value.get("xdp")? {
+        Value::Null => None,
+        purged => Some(XdpPurge {
+            entries_removed: purged.get("entries_removed")?.as_u64()?,
+        }),
+    };
+    let refreshed = value
+        .get("refreshed")?
+        .as_array()?
+        .iter()
+        .map(|row| {
+            let records = row
+                .get("records")?
+                .as_array()?
+                .iter()
+                .map(|record| {
+                    Some(AnswerRecord {
+                        name: record.get("name")?.as_str()?.to_string(),
+                        record_type: record.get("record_type")?.as_str()?.to_string(),
+                        ttl: u32::try_from(record.get("ttl")?.as_u64()?).ok()?,
+                        data: record.get("data")?.as_str()?.to_string(),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(RefreshedName {
+                name: row.get("name")?.as_str()?.to_string(),
+                record_type: row.get("record_type")?.as_str()?.to_string(),
+                status: row.get("status")?.as_str()?.to_string(),
+                answers: u16::try_from(row.get("answers")?.as_u64()?).ok()?,
+                records,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(CacheFlushResult {
+        strategy,
+        record_types: string_array(value, "record_types"),
+        xdp,
+        resolvers: string_array(value, "resolvers"),
+        refreshed,
+    })
 }
 
 fn plugins_from_value(value: &Value) -> Vec<PluginInfo> {

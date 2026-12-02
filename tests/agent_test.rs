@@ -117,6 +117,16 @@ impl doggy_dns_console::datasource::InstanceControl for FailingControl {
             "instance dns-node-1 is not reachable at its control endpoint".to_string(),
         ))
     }
+
+    async fn flush_cache(
+        &self,
+        _id: &str,
+        _flush: doggy_dns_console::domain::CacheFlush,
+    ) -> Result<doggy_dns_console::domain::CacheFlushResult, DataError> {
+        Err(DataError::Control(
+            "instance dns-node-1 is not reachable at its control endpoint".to_string(),
+        ))
+    }
 }
 
 fn service_with_control(

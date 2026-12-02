@@ -6,8 +6,8 @@ use doggy_dns_console::datasource::instances::MergedInstanceSource;
 use doggy_dns_console::datasource::mcp::{InstanceTransport, McpInstanceSource, Probe};
 use doggy_dns_console::datasource::{FixedClock, InstanceControl, InstanceSource, TelemetrySource};
 use doggy_dns_console::domain::{
-    FailureDetail, FailureFilter, FailureGroup, LogLevelChange, LogLevelState, Overview, Range,
-    SeenInstance, Window,
+    CacheFlush, FailureDetail, FailureFilter, FailureGroup, FlushStrategy, LogLevelChange,
+    LogLevelState, Overview, Range, SeenInstance, Window,
 };
 use doggy_dns_console::error::DataError;
 use doggy_dns_console::service::ConsoleService;
@@ -73,9 +73,59 @@ impl InstanceTransport for ControlTransport {
                     .ok_or_else(|| DataError::Invalid("bad args".to_string()))?;
                 Ok(json!({ "stdout": filters, "otlp": filters }))
             }
+            "flush_cache" => flush_answer(&args),
             other => Err(DataError::Invalid(format!("unexpected tool {other}"))),
         }
     }
+}
+
+/// Answers `flush_cache` the way the control plane does: outcome fields in
+/// snake_case, `xdp` only when the clear actually ran the XDP layer.
+fn flush_answer(args: &Value) -> Result<Value, DataError> {
+    let strategy = args
+        .get("strategy")
+        .and_then(Value::as_str)
+        .unwrap_or("clear");
+    if args.get("all").and_then(Value::as_bool) == Some(true) {
+        return Ok(json!({
+            "strategy": "clear",
+            "record_types": [],
+            "xdp": {"entries_removed": 7},
+            "resolvers": ["native", "forward[8.8.8.8:53]"],
+            "refreshed": []
+        }));
+    }
+    let names = args
+        .get("names")
+        .and_then(Value::as_array)
+        .filter(|names| !names.is_empty())
+        .ok_or_else(|| DataError::Invalid("pass `names` or `all`".to_string()))?;
+    let record_types = args
+        .get("record_types")
+        .cloned()
+        .unwrap_or_else(|| json!(["A", "AAAA"]));
+    let refreshed = match strategy {
+        "refresh" => Value::Array(vec![json!({
+            "name": names[0],
+            "record_type": "A",
+            "status": "NOERROR",
+            "answers": 1,
+            "records": [{
+                "name": names[0],
+                "record_type": "A",
+                "ttl": 60,
+                "data": "192.0.2.10"
+            }]
+        })]),
+        _ => json!([]),
+    };
+    Ok(json!({
+        "strategy": strategy,
+        "record_types": record_types,
+        "xdp": if strategy == "refresh" { Value::Null } else { json!({"entries_removed": 2}) },
+        "resolvers": ["native"],
+        "refreshed": refreshed
+    }))
 }
 
 fn merged_with(
@@ -418,5 +468,253 @@ async fn control_resolves_a_producer_instance_id_through_host_telemetry() {
     assert!(
         matches!(error, DataError::Invalid(_)),
         "a host alias must be a 400, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn flush_names_targets_the_exact_process_and_maps_the_args() {
+    let transport = Arc::new(ControlTransport::default());
+    let (merged, _) = merged_with(transport.clone());
+
+    let result = InstanceControl::flush_cache(
+        &merged,
+        "node-a",
+        CacheFlush::Names {
+            names: vec!["a.example.com".to_string()],
+            record_types: Some(vec!["A".to_string()]),
+            strategy: FlushStrategy::Refresh,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.strategy, FlushStrategy::Refresh);
+    assert_eq!(result.record_types, vec!["A".to_string()]);
+    assert_eq!(result.xdp, None);
+    assert_eq!(result.resolvers, vec!["native".to_string()]);
+    assert_eq!(result.refreshed[0].status, "NOERROR");
+    assert_eq!(result.refreshed[0].answers, 1);
+    assert_eq!(result.refreshed[0].records[0].data, "192.0.2.10");
+
+    let calls = transport.calls();
+    let flush = calls
+        .iter()
+        .find(|(_, tool, _)| tool == "flush_cache")
+        .expect("the flush must reach the mcp tool");
+    assert_eq!(flush.0, "http://node-a.internal:19999/mcp");
+    assert_eq!(
+        flush.2,
+        json!({"names": ["a.example.com"], "record_types": ["A"], "strategy": "refresh"})
+    );
+}
+
+#[tokio::test]
+async fn flush_all_sends_only_the_all_flag() {
+    let transport = Arc::new(ControlTransport::default());
+    let (merged, _) = merged_with(transport.clone());
+
+    InstanceControl::flush_cache(&merged, "node-a", CacheFlush::All)
+        .await
+        .unwrap();
+
+    let flush = transport
+        .calls()
+        .into_iter()
+        .find(|(_, tool, _)| tool == "flush_cache")
+        .expect("flush_cache must be called");
+    assert_eq!(flush.2, json!({"all": true}));
+}
+
+#[tokio::test]
+async fn flush_rejects_a_body_without_the_outcome_fields() {
+    let now = 1_761_436_800_000;
+    let telemetry: Arc<dyn TelemetrySource> = Arc::new(SeenOnly(vec![SeenInstance {
+        id: "node-a".to_string(),
+        host: "node-a".to_string(),
+        last_seen: now,
+        endpoint: Some("http://node-a.internal:19999/mcp".to_string()),
+    }]));
+    #[derive(Default)]
+    struct Malformed;
+    #[async_trait]
+    impl InstanceTransport for Malformed {
+        async fn call(
+            &self,
+            _endpoint: &str,
+            tool: &str,
+            _args: Value,
+        ) -> Result<Value, DataError> {
+            match tool {
+                "get_status" => Ok(json!({"instanceId": "node-a", "host": "node-a"})),
+                "flush_cache" => Ok(json!({"unexpected": true})),
+                other => Err(DataError::Invalid(format!("unexpected tool {other}"))),
+            }
+        }
+    }
+    let mcp = Arc::new(McpInstanceSource::new(Vec::new(), Arc::new(Malformed)));
+    let merged = MergedInstanceSource::new(mcp, telemetry, 19090, Arc::new(FixedClock(now)));
+
+    let error = InstanceControl::flush_cache(&merged, "node-a", CacheFlush::All)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DataError::Control(_)),
+        "a body without the outcome fields must not read as an empty flush, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn flush_rejects_a_refreshed_row_missing_the_outcome_fields() {
+    let now = 1_761_436_800_000;
+    let telemetry: Arc<dyn TelemetrySource> = Arc::new(SeenOnly(vec![SeenInstance {
+        id: "node-a".to_string(),
+        host: "node-a".to_string(),
+        last_seen: now,
+        endpoint: Some("http://node-a.internal:19999/mcp".to_string()),
+    }]));
+    #[derive(Default)]
+    struct PartialRow;
+    #[async_trait]
+    impl InstanceTransport for PartialRow {
+        async fn call(
+            &self,
+            _endpoint: &str,
+            tool: &str,
+            _args: Value,
+        ) -> Result<Value, DataError> {
+            match tool {
+                "get_status" => Ok(json!({"instanceId": "node-a", "host": "node-a"})),
+                "flush_cache" => Ok(json!({
+                    "strategy": "refresh",
+                    "record_types": ["A"],
+                    "xdp": null,
+                    "resolvers": ["native"],
+                    "refreshed": [{"name": "a.example.com", "record_type": "A"}]
+                })),
+                other => Err(DataError::Invalid(format!("unexpected tool {other}"))),
+            }
+        }
+    }
+    let mcp = Arc::new(McpInstanceSource::new(Vec::new(), Arc::new(PartialRow)));
+    let merged = MergedInstanceSource::new(mcp, telemetry, 19090, Arc::new(FixedClock(now)));
+
+    let error = InstanceControl::flush_cache(
+        &merged,
+        "node-a",
+        CacheFlush::Names {
+            names: vec!["a.example.com".to_string()],
+            record_types: None,
+            strategy: FlushStrategy::Refresh,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, DataError::Control(_)),
+        "a row without status/answers/records is not the current contract, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn fixture_flush_clear_removes_seeded_entries_once() {
+    let clock = Arc::new(FixedClock(1_761_436_800_000));
+    let fixture = FixtureSource::new(clock);
+
+    let one = InstanceControl::flush_cache(
+        &fixture,
+        "dns-node-1",
+        CacheFlush::Names {
+            names: vec!["a.example.com".to_string()],
+            record_types: Some(vec!["A".to_string()]),
+            strategy: FlushStrategy::Clear,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(one.record_types, vec!["A".to_string()]);
+    assert!(one.refreshed.is_empty());
+    let first = one.xdp.expect("a clear runs the xdp layer").entries_removed;
+    assert!(first >= 1, "the demo cache starts non-empty, got {first}");
+
+    let rest = InstanceControl::flush_cache(&fixture, "dns-node-1", CacheFlush::All)
+        .await
+        .unwrap();
+    assert_eq!(rest.strategy, FlushStrategy::Clear);
+    assert!(
+        rest.record_types.is_empty(),
+        "a full flush takes no type filter"
+    );
+    assert!(rest.xdp.unwrap().entries_removed >= 1);
+
+    let empty = InstanceControl::flush_cache(&fixture, "dns-node-1", CacheFlush::All)
+        .await
+        .unwrap();
+    assert_eq!(empty.xdp.expect("xdp ran").entries_removed, 0);
+}
+
+#[tokio::test]
+async fn fixture_flush_refresh_reports_answers_without_removing() {
+    let clock = Arc::new(FixedClock(1_761_436_800_000));
+    let fixture = FixtureSource::new(clock);
+
+    let refreshed = InstanceControl::flush_cache(
+        &fixture,
+        "dns-node-1",
+        CacheFlush::Names {
+            names: vec!["a.example.com".to_string()],
+            record_types: None,
+            strategy: FlushStrategy::Refresh,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(refreshed.strategy, FlushStrategy::Refresh);
+    assert_eq!(
+        refreshed.record_types,
+        vec!["A", "AAAA"],
+        "the response names the effective type set"
+    );
+    assert!(
+        refreshed.xdp.is_none(),
+        "refresh does not delete xdp entries"
+    );
+    assert_eq!(refreshed.refreshed.len(), 2);
+    assert!(
+        refreshed
+            .refreshed
+            .iter()
+            .all(|row| row.status == "NOERROR")
+    );
+    assert_eq!(refreshed.refreshed[0].records[0].record_type, "A");
+
+    let after = InstanceControl::flush_cache(
+        &fixture,
+        "dns-node-1",
+        CacheFlush::Names {
+            names: vec!["a.example.com".to_string()],
+            record_types: Some(vec!["A".to_string()]),
+            strategy: FlushStrategy::Clear,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        after.xdp.expect("xdp ran").entries_removed >= 1,
+        "a refresh keeps entries, so the following clear still finds one"
+    );
+}
+
+#[tokio::test]
+async fn fixture_flush_rejects_an_unknown_instance() {
+    let clock = Arc::new(FixedClock(1_761_436_800_000));
+    let fixture = FixtureSource::new(clock);
+
+    let error = InstanceControl::flush_cache(&fixture, "missing", CacheFlush::All)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DataError::NotFound(_)),
+        "expected not found, got {error:?}"
     );
 }

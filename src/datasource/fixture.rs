@@ -6,22 +6,33 @@ use serde_json::json;
 
 use crate::datasource::{Clock, InstanceControl, InstanceSource, TelemetrySource};
 use crate::domain::{
-    FailureDetail, FailureFilter, FailureGroup, Instance, InstanceDetail, LogLevelChange,
-    LogLevelState, LogRecord, MetricCounts, Overview, PluginInfo, Range, SeenInstance, SeriesPoint,
-    SpanRecord, Window, WindowMetrics,
+    AnswerRecord, CacheFlush, CacheFlushResult, FailureDetail, FailureFilter, FailureGroup,
+    FlushStrategy, Instance, InstanceDetail, LogLevelChange, LogLevelState, LogRecord,
+    MetricCounts, Overview, PluginInfo, Range, RefreshedName, SeenInstance, SeriesPoint,
+    SpanRecord, Window, WindowMetrics, XdpPurge,
 };
 use crate::error::DataError;
 
 pub struct FixtureSource {
     clock: Arc<dyn Clock>,
     log_level: Mutex<BTreeMap<String, LogLevelState>>,
+    cache_entries: Mutex<BTreeMap<String, u64>>,
 }
+
+/// Entries each demo instance starts with; a flush drains them like the real
+/// cache would, within the process lifetime.
+const FIXTURE_CACHE_ENTRIES: u64 = 12;
+
+/// The record types the instance default set uses; the fixture mirrors the
+/// control plane's documented default so demo answers read realistically.
+const FIXTURE_FLUSH_RECORD_TYPES: [&str; 2] = ["A", "AAAA"];
 
 impl FixtureSource {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
             log_level: Mutex::new(BTreeMap::new()),
+            cache_entries: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -475,11 +486,109 @@ impl InstanceControl for FixtureSource {
             }
         }
     }
+
+    async fn flush_cache(
+        &self,
+        id: &str,
+        flush: CacheFlush,
+    ) -> Result<CacheFlushResult, DataError> {
+        let instance = self
+            .list()
+            .await?
+            .into_iter()
+            .find(|instance| instance.id == id)
+            .ok_or_else(|| DataError::NotFound(format!("instance {id}")))?;
+        let mut entries = self.cache_entries.lock().unwrap();
+        let count = entries
+            .entry(instance.id.clone())
+            .or_insert(FIXTURE_CACHE_ENTRIES);
+        let (strategy, record_types, xdp, refreshed) = match flush {
+            CacheFlush::All => {
+                let removed = std::mem::take(count);
+                (
+                    FlushStrategy::Clear,
+                    Vec::new(),
+                    Some(XdpPurge {
+                        entries_removed: removed,
+                    }),
+                    Vec::new(),
+                )
+            }
+            CacheFlush::Names {
+                names,
+                record_types,
+                strategy,
+            } => {
+                let record_types = record_types.unwrap_or_else(|| {
+                    FIXTURE_FLUSH_RECORD_TYPES
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect()
+                });
+                match strategy {
+                    FlushStrategy::Clear => {
+                        let wanted = (names.len() * record_types.len()) as u64;
+                        let removed = wanted.min(*count);
+                        *count -= removed;
+                        (
+                            FlushStrategy::Clear,
+                            record_types,
+                            Some(XdpPurge {
+                                entries_removed: removed,
+                            }),
+                            Vec::new(),
+                        )
+                    }
+                    FlushStrategy::Refresh => {
+                        let refreshed = names
+                            .iter()
+                            .flat_map(|name| {
+                                record_types.iter().map(move |record_type| {
+                                    let data = fixture_answer_data(name, record_type);
+                                    RefreshedName {
+                                        name: name.clone(),
+                                        record_type: record_type.clone(),
+                                        status: "NOERROR".to_string(),
+                                        answers: 1,
+                                        records: vec![AnswerRecord {
+                                            name: name.clone(),
+                                            record_type: record_type.clone(),
+                                            ttl: 60,
+                                            data,
+                                        }],
+                                    }
+                                })
+                            })
+                            .collect();
+                        (FlushStrategy::Refresh, record_types, None, refreshed)
+                    }
+                }
+            }
+        };
+        Ok(CacheFlushResult {
+            strategy,
+            record_types,
+            xdp,
+            resolvers: vec!["native".to_string()],
+            refreshed,
+        })
+    }
 }
 
 fn default_log_level() -> LogLevelState {
     LogLevelState {
         stdout: Some("info".to_string()),
         otlp: Some("info".to_string()),
+    }
+}
+
+/// Plausible RDATA per record type for the demo refresh rows: documentation
+/// prefixes for addresses, an origin target for CNAME, the owner name else.
+fn fixture_answer_data(name: &str, record_type: &str) -> String {
+    match record_type {
+        "A" => "192.0.2.10".to_string(),
+        "AAAA" => "2001:db8::10".to_string(),
+        "CNAME" => format!("origin.{name}"),
+        other => format!("{name} fixture {other} answer"),
     }
 }

@@ -59,6 +59,10 @@ pub fn business_router(state: ApiState) -> Router {
             "/api/instances/{id}/log-level",
             post(instances::set_log_level),
         )
+        .route(
+            "/api/instances/{id}/flush-cache",
+            post(instances::flush_cache),
+        )
         .route("/api/connections", get(connections::connections))
         .with_state(state)
 }

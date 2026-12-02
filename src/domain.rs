@@ -1,3 +1,4 @@
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -361,6 +362,114 @@ impl LogLevelChange {
             (None, true) => Ok(Self::Reset),
         }
     }
+}
+
+/// Which layers the instance's `flush_cache` tool touches: `clear` drops
+/// entries; `refresh` also re-resolves each (name, type) through the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlushStrategy {
+    #[default]
+    Clear,
+    Refresh,
+}
+
+/// One validated `flush_cache` request: purge everything, or purge the named
+/// zones. The shape mirrors what the control plane honours, so an
+/// unsupported combination never reaches the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheFlush {
+    All,
+    Names {
+        names: Vec<String>,
+        /// `None` leaves the record-type default to the instance.
+        record_types: Option<Vec<String>>,
+        strategy: FlushStrategy,
+    },
+}
+
+impl CacheFlush {
+    /// Interprets the wire shape shared by the HTTP body and the Copilot
+    /// tool. The instance stays authoritative for name and type syntax; this
+    /// only rejects shapes the control plane cannot honour.
+    pub fn from_parts(
+        names: Option<Vec<String>>,
+        all: Option<bool>,
+        record_types: Option<Vec<String>>,
+        strategy: Option<FlushStrategy>,
+    ) -> Result<Self, String> {
+        let strategy = strategy.unwrap_or_default();
+        match (names, all.unwrap_or(false)) {
+            (Some(_), true) => Err("pass either names or all, not both".to_string()),
+            (None, false) => Err("pass names or all".to_string()),
+            (None, true) => {
+                if strategy == FlushStrategy::Refresh {
+                    return Err("strategy refresh requires names".to_string());
+                }
+                if record_types.is_some() {
+                    return Err("record_types cannot be combined with all".to_string());
+                }
+                Ok(Self::All)
+            }
+            (Some(names), false) => {
+                if names.is_empty() {
+                    return Err("names must not be empty".to_string());
+                }
+                if record_types.as_ref().is_some_and(Vec::is_empty) {
+                    return Err("record_types must not be empty".to_string());
+                }
+                Ok(Self::Names {
+                    names,
+                    record_types,
+                    strategy,
+                })
+            }
+        }
+    }
+}
+
+/// The XDP layer's share of a flush: how many kernel entries it deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XdpPurge {
+    pub entries_removed: u64,
+}
+
+/// One answer record a refresh resolution produced, RDATA in text form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerRecord {
+    /// Record owner, FQDN-normalized.
+    pub name: String,
+    pub record_type: String,
+    pub ttl: u32,
+    /// An address, a target name, ... in its textual form.
+    pub data: String,
+}
+
+/// One refreshed (name, type) pair and what its re-resolution produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshedName {
+    pub name: String,
+    pub record_type: String,
+    /// `NOERROR`, `NODATA` (NOERROR with no answers), `NXDOMAIN`, `SERVFAIL`,
+    /// or another RFC mnemonic.
+    pub status: String,
+    pub answers: u16,
+    pub records: Vec<AnswerRecord>,
+}
+
+/// What one `flush_cache` call did, per layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheFlushResult {
+    pub strategy: FlushStrategy,
+    pub record_types: Vec<String>,
+    /// `None` when the XDP layer did not run (disabled, or refresh strategy).
+    pub xdp: Option<XdpPurge>,
+    pub resolvers: Vec<String>,
+    pub refreshed: Vec<RefreshedName>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

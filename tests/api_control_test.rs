@@ -73,6 +73,16 @@ impl InstanceControl for FailingControl {
             "upstream rejected the change".to_string(),
         ))
     }
+
+    async fn flush_cache(
+        &self,
+        _id: &str,
+        _flush: doggy_dns_console::domain::CacheFlush,
+    ) -> Result<doggy_dns_console::domain::CacheFlushResult, DataError> {
+        Err(DataError::Control(
+            "upstream rejected the flush".to_string(),
+        ))
+    }
 }
 
 fn app_with_failing_control() -> axum::Router {
@@ -246,4 +256,113 @@ async fn log_level_rejects_a_malformed_body_as_invalid_request() {
             "{body}: {answer}"
         );
     }
+}
+
+async fn post_flush(app: axum::Router, id: &str, body: Value) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/instances/{id}/flush-cache"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    status_body(response).await
+}
+
+#[tokio::test]
+async fn flush_names_returns_the_camel_case_outcome() {
+    let (status, body) = post_flush(
+        app_with_control(),
+        "dns-node-1",
+        json!({ "names": ["a.example.com"], "recordTypes": ["A"] }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["strategy"], "clear");
+    assert_eq!(body["recordTypes"], json!(["A"]));
+    assert!(
+        body["xdp"]["entriesRemoved"].as_u64().unwrap_or(0) >= 1,
+        "{body}"
+    );
+    assert_eq!(body["resolvers"], json!(["native"]));
+    assert_eq!(body["refreshed"], json!([]));
+}
+
+#[tokio::test]
+async fn flush_all_drains_the_fixture_cache_once() {
+    let app = app_with_control();
+    let (status, first) = post_flush(app.clone(), "dns-node-1", json!({ "all": true })).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert!(first["recordTypes"].as_array().unwrap().is_empty());
+    assert!(first["xdp"]["entriesRemoved"].as_u64().unwrap() >= 1);
+
+    let (status, second) = post_flush(app, "dns-node-1", json!({ "all": true })).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["xdp"]["entriesRemoved"], 0);
+}
+
+#[tokio::test]
+async fn flush_rejects_the_unsupported_shapes() {
+    for body in [
+        json!({ "names": ["a.example.com"], "all": true }),
+        json!({}),
+        json!({ "all": true, "strategy": "refresh" }),
+        json!({ "all": true, "recordTypes": ["A"] }),
+        json!({ "names": [] }),
+        json!({ "names": ["a.example.com"], "recordTypes": [] }),
+    ] {
+        let (status, answer) = post_flush(app_with_control(), "dns-node-1", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "invalid_request",
+            "{body}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn flush_refresh_reports_resolved_answers() {
+    let (status, body) = post_flush(
+        app_with_control(),
+        "dns-node-1",
+        json!({ "names": ["a.example.com"], "strategy": "refresh" }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["xdp"].is_null(), "refresh does not delete: {body}");
+    assert_eq!(body["refreshed"].as_array().unwrap().len(), 2);
+    assert_eq!(body["refreshed"][0]["recordType"], "A");
+    assert_eq!(body["refreshed"][0]["status"], "NOERROR");
+    assert_eq!(body["refreshed"][0]["records"][0]["data"], "192.0.2.10");
+    assert_eq!(body["refreshed"][0]["records"][0]["ttl"], 60);
+}
+
+#[tokio::test]
+async fn flush_without_a_control_handle_is_not_configured() {
+    let (status, body) =
+        post_flush(app_without_control(), "dns-node-1", json!({ "all": true })).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "not_configured");
+}
+
+#[tokio::test]
+async fn flush_of_a_failing_control_is_bad_gateway() {
+    let (status, body) = post_flush(
+        app_with_failing_control(),
+        "dns-node-1",
+        json!({ "all": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "mcp_control_failed");
+}
+
+#[tokio::test]
+async fn flush_of_an_unknown_instance_is_not_found() {
+    let (status, body) = post_flush(app_with_control(), "missing", json!({ "all": true })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }

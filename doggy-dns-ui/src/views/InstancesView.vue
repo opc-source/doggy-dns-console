@@ -10,7 +10,7 @@ import StatusDot from '@/components/StatusDot.vue'
 import TimeRangeControl from '@/components/TimeRangeControl.vue'
 import { apiPost } from '@/api/http'
 import { useInstanceDetail, useInstances } from '@/composables/useInstances'
-import type { Instance, LogLevelState } from '@/api/types'
+import type { CacheFlushResult, FlushStrategy, Instance, LogLevelState } from '@/api/types'
 import {
   DEFAULT_WINDOW_MINUTES,
   parseFilterQuery,
@@ -51,6 +51,13 @@ const logLevelBusy = ref(false)
 const logLevelError = ref<string | null>(null)
 let logLevelSeq = 0
 
+const flushNamesDraft = ref('')
+const flushStrategy = ref<FlushStrategy>('clear')
+const flushBusy = ref(false)
+const flushError = ref<string | null>(null)
+const flushResult = ref<CacheFlushResult | null>(null)
+let flushSeq = 0
+
 watch(selected, () => {
   // The drawer moved: retire any answer still in flight so A's failure cannot
   // render under B, and release the spinner the closed panel will not show.
@@ -58,6 +65,12 @@ watch(selected, () => {
   logLevelDraft.value = ''
   logLevelError.value = null
   logLevelBusy.value = false
+  flushSeq += 1
+  flushNamesDraft.value = ''
+  flushStrategy.value = 'clear'
+  flushError.value = null
+  flushResult.value = null
+  flushBusy.value = false
 })
 
 const logLevels = computed(() => detail.value?.runtime?.logs ?? null)
@@ -98,6 +111,46 @@ function applyDirectives() {
 
 function resetLogLevel() {
   void changeLogLevel({ reset: true })
+}
+
+const flushParsedNames = computed(() =>
+  flushNamesDraft
+    .value
+    .split(/[,\s]+/)
+    .map((name) => name.trim())
+    .filter(Boolean),
+)
+
+async function runFlush(payload: { names?: string[]; all?: boolean; strategy?: FlushStrategy }) {
+  const current = detail.value
+  if (!current || flushBusy.value) return
+  const seq = ++flushSeq
+  flushBusy.value = true
+  flushError.value = null
+  try {
+    const result = await apiPost<CacheFlushResult>(
+      `/api/instances/${encodeURIComponent(current.instance.id)}/flush-cache`,
+      payload,
+    )
+    if (seq !== flushSeq) return
+    flushResult.value = result
+    await refreshDetail({ silent: true })
+  } catch (cause) {
+    if (seq !== flushSeq) return
+    flushError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (seq === flushSeq) flushBusy.value = false
+  }
+}
+
+function flushNames() {
+  const names = flushParsedNames.value
+  if (!names.length) return
+  void runFlush({ names, strategy: flushStrategy.value })
+}
+
+function flushAll() {
+  void runFlush({ all: true })
 }
 
 const online = computed(() => instances.value.filter((item) => item.online).length)
@@ -309,6 +362,100 @@ function describeSignal(signal: unknown): string | null {
                   role="alert"
                 >
                   {{ logLevelError }}
+                </p>
+              </div>
+            </section>
+
+            <section>
+              <h3 class="mb-2 text-[11px] uppercase tracking-[0.14em] text-muted">Response cache flush</h3>
+              <div class="panel p-3">
+                <template v-if="canControl">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <input
+                      v-model="flushNamesDraft"
+                      aria-label="Zone names to flush"
+                      data-testid="flush-names-input"
+                      class="mono min-w-0 flex-1 rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs"
+                      placeholder="a.example.com, b.example.com"
+                      :disabled="flushBusy"
+                      @keydown.enter="flushNames"
+                    />
+                    <select
+                      v-model="flushStrategy"
+                      aria-label="Flush strategy"
+                      data-testid="flush-strategy"
+                      class="rounded-lg border border-border bg-surface-2 px-2 py-2 text-xs"
+                      :disabled="flushBusy"
+                    >
+                      <option value="clear">clear</option>
+                      <option value="refresh">refresh</option>
+                    </select>
+                    <button
+                      data-testid="flush-names"
+                      class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-text disabled:opacity-50"
+                      :disabled="flushBusy || !flushParsedNames.length"
+                      @click="flushNames"
+                    >
+                      Flush names
+                    </button>
+                    <button
+                      data-testid="flush-all"
+                      class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-muted hover:text-text disabled:opacity-50"
+                      :disabled="flushBusy"
+                      @click="flushAll"
+                    >
+                      Flush all
+                    </button>
+                  </div>
+                  <p class="mt-2 text-[11px] text-muted">
+                    clear drops cached answers (default types A, AAAA); refresh
+                    re-resolves the names instead and keeps the old entry when resolution fails.
+                    Editable only through Copilot for other record types.
+                  </p>
+                </template>
+                <p v-else-if="!detail.controlEnabled" class="text-[11px] text-muted">
+                  Runtime control is disabled; set MCP_TOKEN to enable it.
+                </p>
+                <p v-else class="text-[11px] text-muted">
+                  Runtime control needs a reachable MCP endpoint.
+                </p>
+                <p
+                  v-if="flushResult"
+                  class="mono mt-2 text-[11px]"
+                  data-testid="flush-result"
+                  aria-live="polite"
+                >
+                  {{ flushResult.strategy }} · xdp −{{ flushResult.xdp?.entriesRemoved ?? '—' }} ·
+                  resolvers {{ flushResult.resolvers?.join(', ') || '—' }} · refreshed
+                  {{ flushResult.refreshed?.length ?? 0 }}
+                </p>
+                <ul
+                  v-if="flushResult?.refreshed?.length"
+                  class="mt-2 space-y-1"
+                  data-testid="flush-refreshed"
+                >
+                  <li
+                    v-for="(row, index) in flushResult.refreshed"
+                    :key="`${row.name}/${row.recordType}/${index}`"
+                    class="mono text-[11px]"
+                    data-testid="flush-refreshed-row"
+                  >
+                    <span class="text-text">{{ row.name }} {{ row.recordType }}</span>
+                    <span class="text-muted"> · {{ row.status }} · {{ row.answers }} answers</span>
+                    <ul v-if="row.records.length" class="ml-3 list-disc text-muted">
+                      <li v-for="(record, r) in row.records" :key="r" class="mono">
+                        {{ record.data }} <span class="opacity-70">ttl {{ record.ttl }}</span>
+                      </li>
+                    </ul>
+                  </li>
+                </ul>
+                <p
+                  v-if="flushError"
+                  class="mt-2 text-[11px] text-error"
+                  data-testid="flush-error"
+                  role="alert"
+                >
+                  {{ flushError }}
                 </p>
               </div>
             </section>

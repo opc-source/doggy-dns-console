@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use crate::datasource::{Clock, InstanceControl, InstanceSource, TelemetrySource};
 use crate::domain::{
-    FailureDetail, FailureFilter, FailureGroup, Instance, InstanceDetail, LogLevelChange,
-    LogLevelState, Overview, Range, host_filter,
+    CacheFlush, CacheFlushResult, FailureDetail, FailureFilter, FailureGroup, Instance,
+    InstanceDetail, LogLevelChange, LogLevelState, Overview, Range, host_filter,
 };
 use crate::error::DataError;
 use crate::evidence::assemble::assemble;
@@ -32,7 +32,7 @@ impl ConsoleService {
     }
 
     /// Attach the runtime-control surface; without it the console stays
-    /// read-only and `set_log_level` answers [`DataError::NotConfigured`].
+    /// read-only and the control calls answer [`DataError::NotConfigured`].
     pub fn with_control(mut self, control: Arc<dyn InstanceControl>) -> Self {
         self.control = Some(control);
         self
@@ -111,6 +111,22 @@ impl ConsoleService {
                 )
             })?
             .set_log_level(id, change)
+            .await
+    }
+
+    pub async fn flush_cache(
+        &self,
+        id: &str,
+        flush: CacheFlush,
+    ) -> Result<CacheFlushResult, DataError> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| {
+                DataError::NotConfigured(
+                    "runtime cache flush is disabled; set MCP_TOKEN to enable it".to_string(),
+                )
+            })?
+            .flush_cache(id, flush)
             .await
     }
 

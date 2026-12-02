@@ -354,3 +354,164 @@ describe('InstancesView runtime log level race', () => {
     wrapper.unmount()
   })
 })
+
+describe('InstancesView response cache flush', () => {
+  const flushBody = {
+    strategy: 'clear',
+    recordTypes: ['A'],
+    xdp: { entriesRemoved: 12 },
+    resolvers: ['native'],
+    refreshed: [],
+  }
+
+  it('flushes the drafted names with the selected strategy', async () => {
+    const { wrapper } = await mountView('/instances')
+
+    await wrapper.get('[data-testid="flush-names-input"]').setValue('a.example.com, b.example.com')
+    await wrapper.get('[data-testid="flush-strategy"]').setValue('refresh')
+    await wrapper.get('[data-testid="flush-names"]').trigger('click')
+    await flushPromises()
+
+    const post = calls.find((call) => call.url.endsWith('/flush-cache'))
+    expect(post?.method).toBe('POST')
+    expect(post?.url).toBe('/api/instances/n1/flush-cache')
+    expect(post?.body).toEqual({
+      names: ['a.example.com', 'b.example.com'],
+      strategy: 'refresh',
+    })
+    wrapper.unmount()
+  })
+
+  it('flushes every entry without a name list', async () => {
+    const { wrapper } = await mountView('/instances')
+
+    await wrapper.get('[data-testid="flush-all"]').trigger('click')
+    await flushPromises()
+
+    const post = calls.find((call) => call.url.endsWith('/flush-cache'))
+    expect(post?.body).toEqual({ all: true })
+    wrapper.unmount()
+  })
+
+  it('renders the outcome counts the endpoint returned', async () => {
+    const { wrapper } = await mountView(
+      '/instances',
+      () => detailBody(),
+      () => listed,
+      () =>
+        new Response(JSON.stringify(flushBody), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    )
+
+    await wrapper.get('[data-testid="flush-all"]').trigger('click')
+    await flushPromises()
+
+    const result = wrapper.get('[data-testid="flush-result"]').text()
+    expect(result).toContain('12')
+    expect(result).toContain('native')
+    wrapper.unmount()
+  })
+
+  it('shows an em dash when the xdp layer did not run', async () => {
+    const { wrapper } = await mountView(
+      '/instances',
+      () => detailBody(),
+      () => listed,
+      () =>
+        new Response(JSON.stringify({ ...flushBody, strategy: 'refresh', xdp: null }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    )
+
+    await wrapper.get('[data-testid="flush-names-input"]').setValue('a.example.com')
+    await wrapper.get('[data-testid="flush-strategy"]').setValue('refresh')
+    await wrapper.get('[data-testid="flush-names"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="flush-result"]').text()).toContain('—')
+    wrapper.unmount()
+  })
+
+  it('renders the records a refresh resolved', async () => {
+    const refreshBody = {
+      strategy: 'refresh',
+      recordTypes: ['A'],
+      xdp: null,
+      resolvers: ['native'],
+      refreshed: [
+        {
+          name: 'a.example.com',
+          recordType: 'A',
+          status: 'NOERROR',
+          answers: 1,
+          records: [{ name: 'a.example.com', recordType: 'A', ttl: 60, data: '192.0.2.10' }],
+        },
+        {
+          name: 'gone.example.com',
+          recordType: 'A',
+          status: 'NXDOMAIN',
+          answers: 0,
+          records: [],
+        },
+      ],
+    }
+    const { wrapper } = await mountView(
+      '/instances',
+      () => detailBody(),
+      () => listed,
+      () =>
+        new Response(JSON.stringify(refreshBody), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    )
+
+    await wrapper.get('[data-testid="flush-names-input"]').setValue('a.example.com')
+    await wrapper.get('[data-testid="flush-strategy"]').setValue('refresh')
+    await wrapper.get('[data-testid="flush-names"]').trigger('click')
+    await flushPromises()
+
+    const rows = wrapper.findAll('[data-testid="flush-refreshed-row"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.text()).toContain('NOERROR')
+    expect(rows[0]!.text()).toContain('192.0.2.10')
+    expect(rows[0]!.text()).toContain('ttl 60')
+    // A row that resolved nothing keeps its status but grows no record list.
+    expect(rows[1]!.text()).toContain('NXDOMAIN')
+    expect(rows[1]!.find('ul').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('hides the controls when runtime control is disabled', async () => {
+    const { wrapper } = await mountView('/instances', () => detailBody({ controlEnabled: false }))
+
+    expect(wrapper.find('[data-testid="flush-names-input"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="flush-all"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('reports the message when the endpoint rejects the flush', async () => {
+    const { wrapper } = await mountView(
+      '/instances',
+      () => detailBody(),
+      () => listed,
+      () =>
+        new Response(
+          JSON.stringify({
+            error: { code: 'invalid_request', message: 'pass names or all' },
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        ),
+    )
+
+    await wrapper.get('[data-testid="flush-names-input"]').setValue('a.example.com')
+    await wrapper.get('[data-testid="flush-names"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="flush-error"]').text()).toContain('pass names or all')
+    wrapper.unmount()
+  })
+})
