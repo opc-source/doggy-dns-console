@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use crate::datasource::mcp::{McpInstanceSource, Probe};
 use crate::datasource::{Clock, InstanceControl, InstanceSource, TelemetrySource};
 use crate::domain::{
-    CacheFlush, CacheFlushResult, Instance, InstanceDetail, InstanceIdentity, LogLevelChange,
-    LogLevelState, MatchQuality, MatchedInstance, SeenInstance, Window,
+    AclChange, AclState, CacheFlush, CacheFlushResult, Instance, InstanceDetail, InstanceIdentity,
+    LogLevelChange, LogLevelState, MatchQuality, MatchedInstance, SeenInstance, Window,
 };
 use crate::error::DataError;
 
@@ -226,6 +226,13 @@ impl InstanceControl for MergedInstanceSource {
         let seen = self.seen().await;
         self.mcp
             .flush_cache_at(&self.detail_probes(&seen, id), id, flush)
+            .await
+    }
+
+    async fn set_acl(&self, id: &str, change: AclChange) -> Result<AclState, DataError> {
+        let seen = self.seen().await;
+        self.mcp
+            .set_acl_at(&self.detail_probes(&seen, id), id, change)
             .await
     }
 }

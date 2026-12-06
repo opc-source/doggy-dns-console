@@ -7,7 +7,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::domain::{CacheFlush, FailureFilter, FlushStrategy, LogLevelChange, Range, host_filter};
+use crate::domain::{
+    AclChange, AclPolicy, CacheFlush, FailureFilter, FlushStrategy, LogLevelChange, Range,
+    host_filter,
+};
 use crate::error::DataError;
 use crate::service::ConsoleService;
 
@@ -101,6 +104,18 @@ pub struct InstanceCacheFlushArgs {
     pub strategy: Option<FlushStrategy>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceAclArgs {
+    pub instance_id: String,
+    /// Full replacement policy; mutually exclusive with `reset`. Read the
+    /// current one from `get_instance_detail` first.
+    pub policy: Option<AclPolicy>,
+    /// Restore the policy the process started with; mutually exclusive with
+    /// `policy`.
+    pub reset: Option<bool>,
+}
+
 pub struct ConsoleTools {
     pub service: Arc<ConsoleService>,
 }
@@ -182,6 +197,15 @@ pub async fn flush_instance_cache(
         .map_err(DataError::Invalid)?;
     let result = service.flush_cache(&args.instance_id, flush).await?;
     serde_json::to_value(result).map_err(|error| DataError::Invalid(error.to_string()))
+}
+
+pub async fn set_instance_acl(
+    service: &ConsoleService,
+    args: InstanceAclArgs,
+) -> Result<Value, DataError> {
+    let change = AclChange::from_parts(args.policy, args.reset).map_err(DataError::Invalid)?;
+    let state = service.set_acl(&args.instance_id, change).await?;
+    serde_json::to_value(state).map_err(|error| DataError::Invalid(error.to_string()))
 }
 
 pub fn build_tools(service: Arc<ConsoleService>) -> Vec<Arc<dyn Tool>> {
@@ -268,6 +292,17 @@ pub fn build_tools(service: Arc<ConsoleService>) -> Vec<Arc<dyn Tool>> {
             .with_read_only(false)
             .with_concurrency_safe(false),
         ));
+        tools.push(Arc::new(
+            StatefulTool::new(
+                "set_instance_acl",
+                "Replace or restore one doggy-dns instance's runtime DNS access-control policy. Call only when the operator explicitly asks to change who may query the instance; read the current policy from get_instance_detail's runtime.acl first, and restate the policy you are applying. instanceId must be the exact id reported by list_instances or get_instance_detail (for example \"host-pid\"), not the host. Pass exactly one of policy or reset=true. policy replaces the whole policy: enabled toggles enforcement, default (allow|deny) is the verdict for clients neither list names, allow and deny are CIDR blocks (deny wins on overlap; a bare address is a /32 or /128), and action picks refuse (answer REFUSED) or drop (send nothing). A disabled policy serves everyone. The change is atomic, applies to the next query, is idempotent, does not survive a restart and does not modify the configuration file. The answer reports the effective policy and the process-lifetime denied/dropped counters; restate those, do not claim more than they show.",
+                state.clone(),
+                tool_set_instance_acl,
+            )
+            .with_parameters_schema::<InstanceAclArgs>()
+            .with_read_only(false)
+            .with_concurrency_safe(false),
+        ));
     }
     tools
 }
@@ -340,6 +375,15 @@ async fn tool_flush_instance_cache(
     flush_instance_cache(&state.service, args)
         .await
         .map_err(to_adk)
+}
+
+async fn tool_set_instance_acl(
+    state: Arc<ConsoleTools>,
+    _ctx: Arc<dyn ToolContext>,
+    args: Value,
+) -> Result<Value, AdkError> {
+    let args = parse(args)?;
+    set_instance_acl(&state.service, args).await.map_err(to_adk)
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, AdkError> {

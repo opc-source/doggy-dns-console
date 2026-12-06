@@ -6,7 +6,7 @@ use axum::http::{Request, StatusCode};
 use doggy_dns_console::api::state::{ApiState, Probe};
 use doggy_dns_console::datasource::fixture::FixtureSource;
 use doggy_dns_console::datasource::{FixedClock, InstanceControl, InstanceSource, TelemetrySource};
-use doggy_dns_console::domain::{LogLevelChange, LogLevelState};
+use doggy_dns_console::domain::{AclChange, AclState, LogLevelChange, LogLevelState};
 use doggy_dns_console::error::DataError;
 use doggy_dns_console::service::ConsoleService;
 use http_body_util::BodyExt;
@@ -83,6 +83,12 @@ impl InstanceControl for FailingControl {
             "upstream rejected the flush".to_string(),
         ))
     }
+
+    async fn set_acl(&self, _id: &str, _change: AclChange) -> Result<AclState, DataError> {
+        Err(DataError::Control(
+            "upstream rejected the policy".to_string(),
+        ))
+    }
 }
 
 fn app_with_failing_control() -> axum::Router {
@@ -93,6 +99,45 @@ fn app_with_failing_control() -> axum::Router {
         Arc::new(FixedClock(NOW)),
     )
     .with_control(Arc::new(FailingControl));
+    router(service, fixture as Arc<dyn InstanceSource>)
+}
+
+/// Models the instance rejecting the policy it was sent (a bad CIDR or enum
+/// value is `invalid_params` upstream), which the console deliberately does not
+/// validate itself.
+struct RejectingControl;
+
+#[async_trait]
+impl InstanceControl for RejectingControl {
+    async fn set_log_level(
+        &self,
+        _id: &str,
+        _change: LogLevelChange,
+    ) -> Result<LogLevelState, DataError> {
+        Err(DataError::Control("unused".to_string()))
+    }
+
+    async fn flush_cache(
+        &self,
+        _id: &str,
+        _flush: doggy_dns_console::domain::CacheFlush,
+    ) -> Result<doggy_dns_console::domain::CacheFlushResult, DataError> {
+        Err(DataError::Control("unused".to_string()))
+    }
+
+    async fn set_acl(&self, _id: &str, _change: AclChange) -> Result<AclState, DataError> {
+        Err(DataError::Invalid("invalid CIDR: bad-cidr".to_string()))
+    }
+}
+
+fn app_with_rejecting_control() -> axum::Router {
+    let fixture = fixture();
+    let service = ConsoleService::new(
+        fixture.clone() as Arc<dyn TelemetrySource>,
+        fixture.clone() as Arc<dyn InstanceSource>,
+        Arc::new(FixedClock(NOW)),
+    )
+    .with_control(Arc::new(RejectingControl));
     router(service, fixture as Arc<dyn InstanceSource>)
 }
 
@@ -365,4 +410,175 @@ async fn flush_of_a_failing_control_is_bad_gateway() {
 async fn flush_of_an_unknown_instance_is_not_found() {
     let (status, body) = post_flush(app_with_control(), "missing", json!({ "all": true })).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+async fn post_acl(app: axum::Router, id: &str, body: Value) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/instances/{id}/acl"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    status_body(response).await
+}
+
+async fn post_raw_acl(app: axum::Router, id: &str, body: &str) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/instances/{id}/acl"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn acl_set_replaces_the_policy_and_the_detail_shows_it() {
+    let app = app_with_control();
+    let policy = json!({
+        "enabled": true,
+        "default": "allow",
+        "allow": ["10.0.0.0/8"],
+        "deny": ["203.0.113.0/24"],
+        "action": "drop"
+    });
+    let (status, body) = post_acl(app.clone(), "dns-node-1", json!({ "policy": policy })).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["policy"], policy);
+    assert_eq!(body["denied"], 12);
+    assert_eq!(body["dropped"], 0);
+
+    let detail = detail(app, "dns-node-1").await;
+    assert_eq!(detail["runtime"]["acl"]["policy"]["default"], "allow");
+    assert_eq!(detail["runtime"]["acl"]["policy"]["action"], "drop");
+    assert_eq!(
+        detail["runtime"]["acl"]["policy"]["deny"],
+        json!(["203.0.113.0/24"])
+    );
+}
+
+#[tokio::test]
+async fn acl_reset_restores_the_startup_policy() {
+    let app = app_with_control();
+    let (status, _) = post_acl(
+        app.clone(),
+        "dns-node-1",
+        json!({
+            "policy": {
+                "enabled": false,
+                "default": "allow",
+                "allow": [],
+                "deny": [],
+                "action": "drop"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = post_acl(app, "dns-node-1", json!({ "reset": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["policy"]["enabled"], true);
+    assert_eq!(body["policy"]["default"], "deny");
+    assert_eq!(body["policy"]["action"], "refuse");
+    assert_eq!(
+        body["policy"]["allow"],
+        json!(["10.0.0.0/8", "192.168.0.0/16"])
+    );
+}
+
+#[tokio::test]
+async fn acl_rejects_both_and_neither() {
+    for body in [
+        json!({ "policy": { "enabled": true }, "reset": true }),
+        json!({}),
+    ] {
+        let (status, answer) = post_acl(app_with_control(), "dns-node-1", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"]["code"], "invalid_request");
+    }
+}
+
+#[tokio::test]
+async fn acl_rejects_a_misspelled_policy_key() {
+    let (status, answer) = post_acl(
+        app_with_control(),
+        "dns-node-1",
+        json!({ "policy": { "alow": ["10.0.0.0/8"] } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["error"]["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn acl_rejects_a_malformed_body_as_invalid_request() {
+    for body in ["{\"policy\": 5}", "{\"reset\": \"yes\"}", "not json"] {
+        let (status, answer) = post_raw_acl(app_with_control(), "dns-node-1", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "invalid_request",
+            "{body}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn acl_without_a_control_handle_is_not_configured() {
+    let (status, body) = post_acl(
+        app_without_control(),
+        "dns-node-1",
+        json!({ "reset": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "not_configured");
+}
+
+#[tokio::test]
+async fn acl_of_an_unknown_instance_is_not_found() {
+    let (status, body) = post_acl(app_with_control(), "missing", json!({ "reset": true })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn acl_of_a_failing_control_is_bad_gateway() {
+    let (status, body) = post_acl(
+        app_with_failing_control(),
+        "dns-node-1",
+        json!({ "reset": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "mcp_control_failed");
+}
+
+#[tokio::test]
+async fn acl_rejected_by_the_node_is_bad_request() {
+    let (status, body) = post_acl(
+        app_with_rejecting_control(),
+        "dns-node-1",
+        json!({ "policy": { "allow": ["bad-cidr"] } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("invalid CIDR: bad-cidr")),
+        "the node's rejection must reach the caller: {body}"
+    );
 }

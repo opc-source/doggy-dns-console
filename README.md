@@ -3,8 +3,8 @@
 An AI-first operations console for [doggy-dns](../doggy-dns). The dashboard reads
 OpenObserve REST; the copilot uses OpenObserve MCP (allowlisted read-only tools) and the
 doggy-dns instance MCP. The console stays read-only until `MCP_TOKEN` is set — that token also
-unlocks runtime log-level control and response-cache flushes. No login: bind it to loopback by
-default.
+unlocks runtime log-level, access-control and response-cache control. No login: bind it to
+loopback by default.
 
 ## Quick start (no external services)
 
@@ -18,8 +18,8 @@ cd doggy-dns-ui && bun install && bun run dev
 ```
 
 `CONSOLE_DEMO=1` uses built-in fixtures and a scripted model, so the overview, failure drawer,
-the runtime log-level panel and the response-cache flush (both simulated in-process) and one AI
-turn work without OpenObserve,
+the runtime log-level panel, the access-control policy and the response-cache flush (all
+simulated in-process) and one AI turn work without OpenObserve,
 doggy-dns, or an API key. The production build can be served by the Rust binary:
 
 ```bash
@@ -42,22 +42,26 @@ cd .. && CONSOLE_DEMO=1 cargo run
    address; if the control plane binds a different interface, list that node in
    `MCP_ENDPOINTS` instead. Set `MCP_TOKEN` to the control-plane token. The same
    token is the write switch: with it the console may change each node's runtime
-   log filters and flush its response caches; without it the console is read-only.
+   log filters, replace its access-control policy and flush its response caches;
+   without it the console is read-only.
 5. Optional: set `MCP_ENDPOINTS` (comma separated) to probe extra or
    misconfigured nodes that never reach OpenObserve.
 6. `cargo run`.
 
-The console consumes all six control-plane tools: the read-only `get_status`, `list_plugins`,
-`get_config` and `get_runtime_status`, plus `set_log_level` and `flush_cache` when `MCP_TOKEN` is
-set. The instance
+The console consumes all seven control-plane tools: the read-only `get_status`, `list_plugins`,
+`get_config` and `get_runtime_status`, plus `set_log_level`, `flush_cache` and `set_acl` when
+`MCP_TOKEN` is set. The instance
 drawer shows pid/status, plugins, the redacted TOML (with the masked keys listed), live signals
-such as Nacos cache size/push freshness and XDP attachment, and the current `stdout`/`otlp` log
-filters. With the token it can apply EnvFilter-style directives or reset them; the change is
+such as Nacos cache size/push freshness and XDP attachment, the current `stdout`/`otlp` log
+filters, and the effective ACL policy with its denied/dropped counters. With the token it can
+apply EnvFilter-style directives or reset them; the change is
 non-destructive, idempotent, affects both outputs and does not survive a restart. The drawer can
 also purge cached answers by zone name (clear or refresh) or entirely, reporting the per-layer
-outcome. Without the
+outcome, and replace the whole ACL policy or reset it to the startup policy, showing the
+`denied`/`dropped` counters since process start. Without the
 token `POST /api/instances/{id}/log-level` answers `503 not_configured`, the drawer says so, and
-the Copilot does not register `set_instance_log_level` or `flush_instance_cache`.
+the Copilot does not register `set_instance_log_level`, `flush_instance_cache` or
+`set_instance_acl`.
 `MCP_TOKEN` is sent as a bearer token to every probed
 endpoint — static and discovered alike — so anyone able to publish metrics for this OpenObserve
 org can make the console present that token to an address of their choosing; keep the metric
@@ -90,6 +94,7 @@ GET /api/overview?from=&to=&windowMinutes=
 GET /api/instances/{id}?from=&to=&windowMinutes=
 POST /api/instances/{id}/log-level
 POST /api/instances/{id}/flush-cache
+POST /api/instances/{id}/acl
 ```
 
 Both bind the same `RangeQuery` struct (`windowMinutes`, `from`, `to`, epoch
@@ -124,6 +129,16 @@ answer reports what each layer did: `{"strategy", "recordTypes", "xdp":
 status mnemonic (NOERROR/NODATA/NXDOMAIN/SERVFAIL/…) with the records it resolved to.
 `{id}` and the same error codes apply as for
 log-level; a node-side rejection arrives as `400` with the control plane's own message.
+
+`POST /api/instances/{id}/acl` takes exactly one of `{"policy": {...}}` or `{"reset": true}`.
+`policy` is the whole replacement: `{"enabled", "default": "allow"|"deny", "allow": [CIDR, ...],
+"deny": [CIDR, ...], "action": "refuse"|"drop"}`; `deny` wins over `allow`, a bare address is a
+`/32` or `/128`, and a disabled policy serves everyone. Missing fields fall back to the instance
+defaults, while an unknown key or enum value is `400 invalid_request` rather than a silently
+weaker policy. The answer is the effective state, `{"policy": {...}, "denied": n, "dropped": n}`;
+the counters are cumulative since process start and a set or reset does not clear them. `{id}`
+and the same error codes apply as for log-level; the change is runtime-only and never written to
+the config file.
 
 `p95` is the worst bucket inside the bracket, not the last point (the telemetry
 layer takes `max` over the sampled series). The trend and p95 queries share one
@@ -396,11 +411,11 @@ backend and the Vite dev server automatically.
 
 ## Boundaries
 
-- Read-mostly: the writes are `set_log_level` (runtime log filters) and `flush_cache`
-  (response-cache purge/refresh), and only when `MCP_TOKEN` is set. No config writes,
-  DNS mutations, restarts or alert management.
+- Read-mostly: the writes are `set_log_level` (runtime log filters), `flush_cache`
+  (response-cache purge/refresh) and `set_acl` (access-control policy), and only when
+  `MCP_TOKEN` is set. No config writes, DNS mutations, restarts or alert management.
 - Tool failures: a failed control write (`set_instance_log_level`,
-  `flush_instance_cache`) is returned to the model with a
+  `flush_instance_cache`, `set_instance_acl`) is returned to the model with a
   bounded, endpoint-free reason and rendered as an open error card in the Copilot panel;
   the transport detail (endpoint and upstream body) stays in the console log. Raw
   OpenObserve tool messages keep ADK's default withholding.

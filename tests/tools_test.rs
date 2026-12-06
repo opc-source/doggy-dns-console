@@ -2,14 +2,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use doggy_dns_console::agent::tools::{
-    self, FailureArgs, InstanceArgs, InstanceCacheFlushArgs, InstanceLogLevelArgs, OverviewArgs,
-    TraceArgs,
+    self, FailureArgs, InstanceAclArgs, InstanceArgs, InstanceCacheFlushArgs, InstanceLogLevelArgs,
+    OverviewArgs, TraceArgs,
 };
 use doggy_dns_console::datasource::fixture::FixtureSource;
 use doggy_dns_console::datasource::{FixedClock, InstanceSource, TelemetrySource};
 use doggy_dns_console::domain::{
-    FailureDetail, FailureFilter, FailureGroup, FlushStrategy, Overview, Range, SeenInstance,
-    Window,
+    AclAction, AclDefault, AclPolicy, FailureDetail, FailureFilter, FailureGroup, FlushStrategy,
+    Overview, Range, SeenInstance, Window,
 };
 use doggy_dns_console::error::DataError;
 use doggy_dns_console::service::ConsoleService;
@@ -48,6 +48,10 @@ async fn get_overview_tool_returns_service_payload() {
             .iter()
             .all(|tool| tool.name() != "flush_instance_cache"),
         "a console without a control handle must not advertise the flush tool"
+    );
+    assert!(
+        tools.iter().all(|tool| tool.name() != "set_instance_acl"),
+        "a console without a control handle must not advertise the ACL tool"
     );
     let value = tools::get_overview(
         &service,
@@ -528,7 +532,7 @@ async fn set_instance_log_level_rejects_both_and_neither() {
 async fn set_instance_log_level_tool_is_registered_as_a_write() {
     let service = fixture_service_with_control();
     let tools = tools::build_tools(Arc::new(service));
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
     let tool = tools
         .iter()
         .find(|tool| tool.name() == "set_instance_log_level")
@@ -646,5 +650,111 @@ async fn flush_instance_cache_tool_is_registered_as_a_write() {
     assert!(
         description.contains("not the host"),
         "the tool must demand the exact id: {description}"
+    );
+}
+
+fn acl_policy() -> AclPolicy {
+    AclPolicy {
+        enabled: true,
+        default: AclDefault::Deny,
+        allow: vec!["10.0.0.0/8".to_string()],
+        deny: vec!["203.0.113.0/24".to_string()],
+        action: AclAction::Drop,
+    }
+}
+
+#[tokio::test]
+async fn set_instance_acl_tool_applies_and_resets() {
+    let service = fixture_service_with_control();
+    let value = tools::set_instance_acl(
+        &service,
+        InstanceAclArgs {
+            instance_id: "dns-node-1".to_string(),
+            policy: Some(acl_policy()),
+            reset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["policy"]["enabled"], true);
+    assert_eq!(value["policy"]["default"], "deny");
+    assert_eq!(value["policy"]["allow"], json!(["10.0.0.0/8"]));
+    assert_eq!(value["policy"]["deny"], json!(["203.0.113.0/24"]));
+    assert_eq!(value["policy"]["action"], "drop");
+    assert_eq!(value["denied"], 12);
+    assert_eq!(value["dropped"], 0);
+
+    let detail = tools::get_instance_detail(
+        &service,
+        InstanceArgs {
+            instance_id: "dns-node-1".to_string(),
+            window_minutes: None,
+            from: None,
+            to: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["runtime"]["acl"]["policy"]["action"], "drop");
+    assert_eq!(detail["runtime"]["acl"]["denied"], 12);
+
+    let reset = tools::set_instance_acl(
+        &service,
+        InstanceAclArgs {
+            instance_id: "dns-node-1".to_string(),
+            policy: None,
+            reset: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reset["policy"]["enabled"], true);
+    assert_eq!(reset["policy"]["action"], "refuse");
+    assert_eq!(reset["policy"]["deny"], json!(["203.0.113.0/24"]));
+}
+
+#[tokio::test]
+async fn set_instance_acl_rejects_both_and_neither() {
+    let service = fixture_service_with_control();
+    for (policy, reset) in [(Some(acl_policy()), Some(true)), (None, None)] {
+        let error = tools::set_instance_acl(
+            &service,
+            InstanceAclArgs {
+                instance_id: "dns-node-1".to_string(),
+                policy,
+                reset,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, DataError::Invalid(_)),
+            "expected a rejection, got {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn set_instance_acl_tool_is_registered_as_a_write() {
+    let service = fixture_service_with_control();
+    let tools = tools::build_tools(Arc::new(service));
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name() == "set_instance_acl")
+        .expect("set_instance_acl is registered");
+    assert!(!tool.is_read_only(), "an ACL change is a write");
+    assert!(!tool.is_concurrency_safe(), "writes must run one at a time");
+    let description = tool.description();
+    assert!(
+        description.contains("not the host"),
+        "the tool must demand the exact id: {description}"
+    );
+    assert!(
+        description.contains("replaces the whole policy"),
+        "the replacement semantics must be stated: {description}"
+    );
+    assert!(
+        description.contains("deny wins on overlap"),
+        "the match order must be stated: {description}"
     );
 }

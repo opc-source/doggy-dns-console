@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 
 use crate::datasource::InstanceSource;
 use crate::domain::{
-    AnswerRecord, CacheFlush, CacheFlushResult, FlushStrategy, Instance, InstanceDetail,
-    LogLevelChange, LogLevelState, PluginInfo, RefreshedName, XdpPurge,
+    AclAction, AclChange, AclDefault, AclPolicy, AclState, AnswerRecord, CacheFlush,
+    CacheFlushResult, FlushStrategy, Instance, InstanceDetail, LogLevelChange, LogLevelState,
+    PluginInfo, RefreshedName, XdpPurge,
 };
 use crate::error::DataError;
 
@@ -504,6 +505,26 @@ impl McpInstanceSource {
             DataError::Control("mcp flush_cache returned an unexpected body".to_string())
         })
     }
+
+    pub async fn set_acl_at(
+        &self,
+        probes: &[Probe],
+        id: &str,
+        change: AclChange,
+    ) -> Result<AclState, DataError> {
+        let probe = self.control_endpoint(probes, id).await?;
+        let args = match &change {
+            AclChange::Set(policy) => json!({ "policy": policy }),
+            AclChange::Reset => json!({ "reset": true }),
+        };
+        let state = self
+            .transport
+            .call_control(&probe.endpoint, "set_acl", args)
+            .await?;
+        acl_state_from_value(&state).ok_or_else(|| {
+            DataError::Control("mcp set_acl returned an unexpected body".to_string())
+        })
+    }
 }
 
 #[async_trait]
@@ -594,6 +615,43 @@ fn string_array(value: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// An array of strings that must be present: a missing list is a malformed
+/// body, not an empty policy.
+fn string_list(value: &Value, key: &str) -> Option<Vec<String>> {
+    value
+        .get(key)?
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(ToString::to_string))
+        .collect()
+}
+
+/// Parses the `set_acl` body, which the control plane emits in snake_case. A
+/// body missing any policy field or counter is malformed: an unknown enum value
+/// must not read as the default verdict or action.
+fn acl_state_from_value(value: &Value) -> Option<AclState> {
+    let policy = value.get("policy")?;
+    Some(AclState {
+        policy: AclPolicy {
+            enabled: policy.get("enabled")?.as_bool()?,
+            default: match policy.get("default")?.as_str()? {
+                "allow" => AclDefault::Allow,
+                "deny" => AclDefault::Deny,
+                _ => return None,
+            },
+            allow: string_list(policy, "allow")?,
+            deny: string_list(policy, "deny")?,
+            action: match policy.get("action")?.as_str()? {
+                "refuse" => AclAction::Refuse,
+                "drop" => AclAction::Drop,
+                _ => return None,
+            },
+        },
+        denied: value.get("denied")?.as_u64()?,
+        dropped: value.get("dropped")?.as_u64()?,
+    })
 }
 
 /// Parses the `flush_cache` outcome body, which the control plane emits in
@@ -708,5 +766,44 @@ mod tests {
             "get_status",
         );
         assert!(matches!(mapped, DataError::Upstream(_)));
+    }
+
+    #[test]
+    fn acl_state_requires_every_field_and_known_enum_values() {
+        let valid = json!({
+            "policy": {
+                "enabled": true,
+                "default": "allow",
+                "allow": ["10.0.0.0/8"],
+                "deny": [],
+                "action": "drop"
+            },
+            "denied": 2,
+            "dropped": 3
+        });
+        let state = acl_state_from_value(&valid).expect("valid body");
+        assert_eq!(state.policy.default, AclDefault::Allow);
+        assert_eq!(state.policy.action, AclAction::Drop);
+        assert_eq!((state.denied, state.dropped), (2, 3));
+
+        let without_counter = json!({ "policy": valid["policy"].clone() });
+        assert!(acl_state_from_value(&without_counter).is_none());
+
+        for (key, value) in [("default", "maybe"), ("action", "reject")] {
+            let mut broken = valid.clone();
+            broken["policy"][key] = json!(value);
+            assert!(acl_state_from_value(&broken).is_none(), "unknown {key}");
+        }
+
+        let mut missing_list = valid.clone();
+        missing_list["policy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allow");
+        assert!(acl_state_from_value(&missing_list).is_none());
+
+        let mut mistyped_list = valid.clone();
+        mistyped_list["policy"]["deny"] = json!("203.0.113.0/24");
+        assert!(acl_state_from_value(&mistyped_list).is_none());
     }
 }

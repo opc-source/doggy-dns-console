@@ -127,6 +127,16 @@ impl doggy_dns_console::datasource::InstanceControl for FailingControl {
             "instance dns-node-1 is not reachable at its control endpoint".to_string(),
         ))
     }
+
+    async fn set_acl(
+        &self,
+        _id: &str,
+        _change: doggy_dns_console::domain::AclChange,
+    ) -> Result<doggy_dns_console::domain::AclState, DataError> {
+        Err(DataError::Control(
+            "instance dns-node-1 is not reachable at its control endpoint".to_string(),
+        ))
+    }
 }
 
 fn service_with_control(
@@ -224,5 +234,28 @@ async fn the_model_receives_the_specific_control_failure() {
     assert!(
         request.contains("instance dns-node-1 is not reachable at its control endpoint"),
         "the model request must carry the control failure message: {request}"
+    );
+}
+
+#[tokio::test]
+async fn the_acl_tool_failure_reaches_the_model_too() {
+    let service = service_with_control(Arc::new(FailingControl));
+    let model = Arc::new(ScriptedLlm::new(
+        "test",
+        [
+            ScriptedResponse::function_call(
+                "set_instance_acl",
+                json!({ "instanceId": "dns-node-1", "reset": true }),
+            ),
+            ScriptedResponse::text("访问控制调整失败。"),
+        ],
+    ));
+
+    let output = run_scripted(model.clone(), service, "恢复默认访问控制").await;
+    assert_eq!(output, "访问控制调整失败。");
+    let request = second_request_text(&model);
+    assert!(
+        request.contains("instance dns-node-1 is not reachable at its control endpoint"),
+        "the model request must carry the ACL control failure: {request}"
     );
 }

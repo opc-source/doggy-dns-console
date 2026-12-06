@@ -7,13 +7,13 @@ use crate::api::RangeQuery;
 use crate::api::error::ApiError;
 use crate::api::state::ApiState;
 use crate::domain::{
-    CacheFlush, CacheFlushResult, FlushStrategy, Instance, InstanceDetail, LogLevelChange,
-    LogLevelState,
+    AclChange, AclPolicy, AclState, CacheFlush, CacheFlushResult, FlushStrategy, Instance,
+    InstanceDetail, LogLevelChange, LogLevelState,
 };
 use crate::error::DataError;
 
 /// The detail payload plus the process-wide capability bit the drawer needs to
-/// decide whether to render the log-level control.
+/// decide whether to render the runtime controls.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceDetailResponse {
@@ -48,6 +48,19 @@ impl FlushCacheRequest {
     fn into_flush(self) -> Result<CacheFlush, DataError> {
         CacheFlush::from_parts(self.names, self.all, self.record_types, self.strategy)
             .map_err(DataError::Invalid)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AclRequest {
+    pub policy: Option<AclPolicy>,
+    pub reset: Option<bool>,
+}
+
+impl AclRequest {
+    fn into_change(self) -> Result<AclChange, DataError> {
+        AclChange::from_parts(self.policy, self.reset).map_err(DataError::Invalid)
     }
 }
 
@@ -88,4 +101,14 @@ pub async fn flush_cache(
     let Json(request) = payload.map_err(|rejection| DataError::Invalid(rejection.body_text()))?;
     let flush = request.into_flush()?;
     Ok(Json(state.service.flush_cache(&id, flush).await?))
+}
+
+pub async fn set_acl(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    payload: Result<Json<AclRequest>, JsonRejection>,
+) -> Result<Json<AclState>, ApiError> {
+    let Json(request) = payload.map_err(|rejection| DataError::Invalid(rejection.body_text()))?;
+    let change = request.into_change()?;
+    Ok(Json(state.service.set_acl(&id, change).await?))
 }

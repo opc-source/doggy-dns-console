@@ -515,3 +515,234 @@ describe('InstancesView response cache flush', () => {
     wrapper.unmount()
   })
 })
+
+describe('InstancesView access control', () => {
+  const aclState = {
+    policy: {
+      enabled: true,
+      default: 'deny',
+      allow: ['10.0.0.0/8'],
+      deny: ['203.0.113.0/24'],
+      action: 'refuse',
+    },
+    denied: 12,
+    dropped: 0,
+  }
+
+  function withAcl() {
+    return detailBody({
+      runtime: {
+        signals: {},
+        logs: { stdout: 'info', otlp: 'info' },
+        acl: aclState,
+      },
+    })
+  }
+
+  function aclResponse(body: unknown, status = 200) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  it('shows the policy and the counters the node reports', async () => {
+    const { wrapper } = await mountView('/instances', withAcl)
+
+    expect(wrapper.get('[data-testid="acl-policy"]').text()).toBe('deny by default · refuse')
+    expect(wrapper.get('[data-testid="acl-counters"]').text()).toBe('12 / 0')
+    expect(wrapper.get('[data-testid="acl-allow"]').text()).toBe('allow 10.0.0.0/8')
+    expect(wrapper.get('[data-testid="acl-deny"]').text()).toBe('deny 203.0.113.0/24')
+    wrapper.unmount()
+  })
+
+  it('prefills the editor from the current policy', async () => {
+    const { wrapper } = await mountView('/instances', withAcl)
+
+    expect(
+      (wrapper.get('[data-testid="acl-enabled"]').element as HTMLInputElement).checked,
+    ).toBe(true)
+    expect((wrapper.get('[data-testid="acl-default"]').element as HTMLSelectElement).value).toBe(
+      'deny',
+    )
+    expect((wrapper.get('[data-testid="acl-action"]').element as HTMLSelectElement).value).toBe(
+      'refuse',
+    )
+    expect(
+      (wrapper.get('[data-testid="acl-allow-input"]').element as HTMLTextAreaElement).value,
+    ).toBe('10.0.0.0/8')
+    wrapper.unmount()
+  })
+
+  it('applies the whole policy and refetches the detail', async () => {
+    const { wrapper } = await mountView('/instances', withAcl, () => listed, () =>
+      aclResponse({
+        policy: {
+          enabled: false,
+          default: 'allow',
+          allow: ['192.168.0.0/16', '2001:db8::/32'],
+          deny: [],
+          action: 'drop',
+        },
+        denied: 12,
+        dropped: 0,
+      }),
+    )
+    const before = fetches.filter((url) => url.includes('/api/instances/')).length
+
+    await wrapper.get('[data-testid="acl-enabled"]').setValue(false)
+    await wrapper.get('[data-testid="acl-default"]').setValue('allow')
+    await wrapper.get('[data-testid="acl-action"]').setValue('drop')
+    await wrapper
+      .get('[data-testid="acl-allow-input"]')
+      .setValue('192.168.0.0/16\n2001:db8::/32')
+    await wrapper.get('[data-testid="acl-deny-input"]').setValue('')
+    await wrapper.get('[data-testid="acl-apply"]').trigger('click')
+    await flushPromises()
+
+    const post = calls.find((call) => call.url.endsWith('/acl'))
+    expect(post?.method).toBe('POST')
+    expect(post?.url).toBe('/api/instances/n1/acl')
+    expect(post?.body).toEqual({
+      policy: {
+        enabled: false,
+        default: 'allow',
+        allow: ['192.168.0.0/16', '2001:db8::/32'],
+        deny: [],
+        action: 'drop',
+      },
+    })
+    const after = fetches.filter((url) => url.includes('/api/instances/')).length
+    expect(after).toBe(before + 1)
+    wrapper.unmount()
+  })
+
+  it('resets to the startup policy', async () => {
+    const { wrapper } = await mountView('/instances', withAcl, () => listed, () =>
+      aclResponse(aclState),
+    )
+
+    await wrapper.get('[data-testid="acl-reset"]').trigger('click')
+    await flushPromises()
+
+    const post = calls.find((call) => call.url.endsWith('/acl'))
+    expect(post?.body).toEqual({ reset: true })
+    wrapper.unmount()
+  })
+
+  it('hides the editor when runtime control is disabled', async () => {
+    const { wrapper } = await mountView('/instances', () => detailBody({ controlEnabled: false }))
+
+    expect(wrapper.find('[data-testid="acl-enabled"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('MCP_TOKEN')
+    wrapper.unmount()
+  })
+
+  it('reports the message when the endpoint rejects the policy', async () => {
+    const { wrapper } = await mountView('/instances', withAcl, () => listed, () =>
+      aclResponse(
+        { error: { code: 'invalid_request', message: 'invalid CIDR: 10.0.0.0/33' } },
+        400,
+      ),
+    )
+
+    await wrapper.get('[data-testid="acl-allow-input"]').setValue('10.0.0.0/33')
+    await wrapper.get('[data-testid="acl-apply"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="acl-error"]').text()).toContain('invalid CIDR')
+    wrapper.unmount()
+  })
+})
+
+describe('InstancesView access control guards', () => {
+  const aclState = {
+    policy: {
+      enabled: true,
+      default: 'deny',
+      allow: ['10.0.0.0/8'],
+      deny: ['203.0.113.0/24'],
+      action: 'refuse',
+    },
+    denied: 12,
+    dropped: 0,
+  }
+
+  function detailWithAcl(instance = listed[0]!) {
+    return detailBody({
+      instance,
+      runtime: {
+        signals: {},
+        logs: { stdout: 'info', otlp: 'info' },
+        acl: aclState,
+      },
+    })
+  }
+
+  it('refuses to replace a policy it could not read', async () => {
+    const { wrapper } = await mountView('/instances')
+
+    expect(wrapper.text()).toContain('MCP did not return an ACL policy.')
+    expect(wrapper.get('[data-testid="acl-apply"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="acl-reset"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('keeps the operator edits across a range refetch', async () => {
+    const { wrapper } = await mountView('/instances?windowMinutes=60', () => detailWithAcl())
+
+    await wrapper.get('[data-testid="acl-allow-input"]').setValue('198.51.100.0/24')
+    await wrapper.get('[data-testid="quick-7d"]').trigger('click')
+    await flushPromises()
+
+    expect(
+      (wrapper.get('[data-testid="acl-allow-input"]').element as HTMLTextAreaElement).value,
+    ).toBe('198.51.100.0/24')
+    wrapper.unmount()
+  })
+
+  it('discards a failed ACL change after the drawer moved to another instance', async () => {
+    const second = {
+      id: 'n2',
+      host: 'dns-node-2',
+      version: '0.1.0',
+      online: true,
+      lastSeen: 1,
+      mcpReachable: true,
+    }
+    let resolvePost!: (response: Response) => void
+    const pending = new Promise<Response>((resolve) => {
+      resolvePost = resolve
+    })
+
+    const { wrapper } = await mountView(
+      '/instances',
+      (url) => detailWithAcl(url?.includes('/n2') ? second : listed[0]!),
+      () => [listed[0]!, second],
+      () => pending,
+    )
+
+    await wrapper.get('[data-testid="acl-apply"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[aria-label="Close"]').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button.panel')[1]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('dns-node-2')
+    expect(wrapper.get('[data-testid="acl-reset"]').attributes('disabled')).toBeUndefined()
+
+    resolvePost(
+      new Response(
+        JSON.stringify({
+          error: { code: 'invalid_request', message: 'stale acl failure' },
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('stale acl failure')
+    wrapper.unmount()
+  })
+})

@@ -6,10 +6,10 @@ use serde_json::json;
 
 use crate::datasource::{Clock, InstanceControl, InstanceSource, TelemetrySource};
 use crate::domain::{
-    AnswerRecord, CacheFlush, CacheFlushResult, FailureDetail, FailureFilter, FailureGroup,
-    FlushStrategy, Instance, InstanceDetail, LogLevelChange, LogLevelState, LogRecord,
-    MetricCounts, Overview, PluginInfo, Range, RefreshedName, SeenInstance, SeriesPoint,
-    SpanRecord, Window, WindowMetrics, XdpPurge,
+    AclAction, AclChange, AclDefault, AclPolicy, AclState, AnswerRecord, CacheFlush,
+    CacheFlushResult, FailureDetail, FailureFilter, FailureGroup, FlushStrategy, Instance,
+    InstanceDetail, LogLevelChange, LogLevelState, LogRecord, MetricCounts, Overview, PluginInfo,
+    Range, RefreshedName, SeenInstance, SeriesPoint, SpanRecord, Window, WindowMetrics, XdpPurge,
 };
 use crate::error::DataError;
 
@@ -17,6 +17,7 @@ pub struct FixtureSource {
     clock: Arc<dyn Clock>,
     log_level: Mutex<BTreeMap<String, LogLevelState>>,
     cache_entries: Mutex<BTreeMap<String, u64>>,
+    acl: Mutex<BTreeMap<String, AclState>>,
 }
 
 /// Entries each demo instance starts with; a flush drains them like the real
@@ -33,7 +34,27 @@ impl FixtureSource {
             clock,
             log_level: Mutex::new(BTreeMap::new()),
             cache_entries: Mutex::new(BTreeMap::new()),
+            acl: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn acl_state(&self, id: &str) -> AclState {
+        self.acl
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(default_acl_state)
+    }
+
+    /// Resolve an exact instance id for a runtime write; like the real control
+    /// path, a host alias is never a write target.
+    async fn exact_instance(&self, id: &str) -> Result<Instance, DataError> {
+        self.list()
+            .await?
+            .into_iter()
+            .find(|instance| instance.id == id)
+            .ok_or_else(|| DataError::NotFound(format!("instance {id}")))
     }
 
     fn log_state(&self, id: &str) -> LogLevelState {
@@ -392,6 +413,7 @@ impl InstanceSource for FixtureSource {
             .find(|instance| instance.id == id || instance.host == id)
             .ok_or_else(|| DataError::NotFound(format!("instance {id}")))?;
         let logs = self.log_state(&instance.id);
+        let acl = self.acl_state(&instance.id);
         Ok(InstanceDetail {
             instance,
             pid: Some(4242),
@@ -433,7 +455,8 @@ impl InstanceSource for FixtureSource {
                     "nacos.nacos.local": {"cachedServices": 42, "lastPushSecondsAgo": 3},
                     "xdp": {"attached": true}
                 },
-                "logs": logs
+                "logs": logs,
+                "acl": acl
             })),
             failure_count: None,
         })
@@ -464,12 +487,7 @@ impl InstanceControl for FixtureSource {
         id: &str,
         change: LogLevelChange,
     ) -> Result<LogLevelState, DataError> {
-        let instance = self
-            .list()
-            .await?
-            .into_iter()
-            .find(|instance| instance.id == id)
-            .ok_or_else(|| DataError::NotFound(format!("instance {id}")))?;
+        let instance = self.exact_instance(id).await?;
         let mut state = self.log_level.lock().unwrap();
         match change {
             LogLevelChange::Set(directives) => {
@@ -492,12 +510,7 @@ impl InstanceControl for FixtureSource {
         id: &str,
         flush: CacheFlush,
     ) -> Result<CacheFlushResult, DataError> {
-        let instance = self
-            .list()
-            .await?
-            .into_iter()
-            .find(|instance| instance.id == id)
-            .ok_or_else(|| DataError::NotFound(format!("instance {id}")))?;
+        let instance = self.exact_instance(id).await?;
         let mut entries = self.cache_entries.lock().unwrap();
         let count = entries
             .entry(instance.id.clone())
@@ -572,6 +585,42 @@ impl InstanceControl for FixtureSource {
             resolvers: vec!["native".to_string()],
             refreshed,
         })
+    }
+
+    async fn set_acl(&self, id: &str, change: AclChange) -> Result<AclState, DataError> {
+        let instance = self.exact_instance(id).await?;
+        let mut states = self.acl.lock().unwrap();
+        let current = states
+            .get(&instance.id)
+            .cloned()
+            .unwrap_or_else(default_acl_state);
+        // Like the instance, replacing or restoring the policy keeps the
+        // process-lifetime counters.
+        let policy = match change {
+            AclChange::Set(policy) => policy,
+            AclChange::Reset => default_acl_state().policy,
+        };
+        let next = AclState {
+            policy,
+            denied: current.denied,
+            dropped: current.dropped,
+        };
+        states.insert(instance.id.clone(), next.clone());
+        Ok(next)
+    }
+}
+
+fn default_acl_state() -> AclState {
+    AclState {
+        policy: AclPolicy {
+            enabled: true,
+            default: AclDefault::Deny,
+            allow: vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()],
+            deny: vec!["203.0.113.0/24".to_string()],
+            action: AclAction::Refuse,
+        },
+        denied: 12,
+        dropped: 0,
     }
 }
 

@@ -6,8 +6,9 @@ use doggy_dns_console::datasource::instances::MergedInstanceSource;
 use doggy_dns_console::datasource::mcp::{InstanceTransport, McpInstanceSource, Probe};
 use doggy_dns_console::datasource::{FixedClock, InstanceControl, InstanceSource, TelemetrySource};
 use doggy_dns_console::domain::{
-    CacheFlush, FailureDetail, FailureFilter, FailureGroup, FlushStrategy, LogLevelChange,
-    LogLevelState, Overview, Range, SeenInstance, Window,
+    AclAction, AclChange, AclDefault, AclPolicy, CacheFlush, FailureDetail, FailureFilter,
+    FailureGroup, FlushStrategy, LogLevelChange, LogLevelState, Overview, Range, SeenInstance,
+    Window,
 };
 use doggy_dns_console::error::DataError;
 use doggy_dns_console::service::ConsoleService;
@@ -74,6 +75,7 @@ impl InstanceTransport for ControlTransport {
                 Ok(json!({ "stdout": filters, "otlp": filters }))
             }
             "flush_cache" => flush_answer(&args),
+            "set_acl" => acl_answer(&args),
             other => Err(DataError::Invalid(format!("unexpected tool {other}"))),
         }
     }
@@ -126,6 +128,28 @@ fn flush_answer(args: &Value) -> Result<Value, DataError> {
         "resolvers": ["native"],
         "refreshed": refreshed
     }))
+}
+
+/// Answers `set_acl` the way the control plane does: the replacement policy
+/// echoed back under `policy`, counters in snake_case.
+fn acl_answer(args: &Value) -> Result<Value, DataError> {
+    if args.get("reset").and_then(Value::as_bool) == Some(true) {
+        return Ok(json!({
+            "policy": {
+                "enabled": true,
+                "default": "deny",
+                "allow": ["10.0.0.0/8"],
+                "deny": [],
+                "action": "refuse"
+            },
+            "denied": 5,
+            "dropped": 1
+        }));
+    }
+    let policy = args
+        .get("policy")
+        .ok_or_else(|| DataError::Invalid("pass `policy` or `reset`".to_string()))?;
+    Ok(json!({ "policy": policy, "denied": 5, "dropped": 1 }))
 }
 
 fn merged_with(
@@ -269,6 +293,7 @@ impl InstanceTransport for EmptyStateTransport {
         match tool {
             "get_status" => Ok(json!({ "instanceId": "node-a", "host": "node-a" })),
             "set_log_level" => Ok(json!({})),
+            "set_acl" => Ok(json!({})),
             other => Err(DataError::Invalid(format!("unexpected tool {other}"))),
         }
     }
@@ -711,6 +736,148 @@ async fn fixture_flush_rejects_an_unknown_instance() {
     let fixture = FixtureSource::new(clock);
 
     let error = InstanceControl::flush_cache(&fixture, "missing", CacheFlush::All)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DataError::NotFound(_)),
+        "expected not found, got {error:?}"
+    );
+}
+
+fn test_policy() -> AclPolicy {
+    AclPolicy {
+        enabled: true,
+        default: AclDefault::Deny,
+        allow: vec!["10.0.0.0/8".to_string()],
+        deny: vec!["203.0.113.0/24".to_string()],
+        action: AclAction::Drop,
+    }
+}
+
+#[tokio::test]
+async fn control_sends_the_whole_acl_policy_and_parses_the_state() {
+    let transport = Arc::new(ControlTransport::default());
+    let (merged, _) = merged_with(transport.clone());
+    let policy = test_policy();
+
+    let state = InstanceControl::set_acl(&merged, "node-a", AclChange::Set(policy.clone()))
+        .await
+        .unwrap();
+
+    assert_eq!(state.policy, policy);
+    assert_eq!((state.denied, state.dropped), (5, 1));
+    let calls = transport.calls();
+    assert_eq!(calls[1].0, "http://node-a.internal:19999/mcp");
+    assert_eq!(calls[1].1, "set_acl");
+    assert_eq!(calls[1].2, json!({ "policy": policy }));
+    // The console forwards the instance's own snake_case keys; the equality
+    // above compares our serializer with itself and cannot catch key drift.
+    let keys: Vec<&str> = calls[1].2["policy"]
+        .as_object()
+        .expect("policy object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["action", "allow", "default", "deny", "enabled"]);
+}
+
+#[tokio::test]
+async fn acl_reset_sends_the_reset_flag() {
+    let transport = Arc::new(ControlTransport::default());
+    let (merged, _) = merged_with(transport.clone());
+
+    let state = InstanceControl::set_acl(&merged, "node-a", AclChange::Reset)
+        .await
+        .unwrap();
+
+    assert!(state.policy.enabled);
+    assert_eq!(state.policy.allow, vec!["10.0.0.0/8".to_string()]);
+    assert_eq!(transport.calls()[1].2, json!({ "reset": true }));
+}
+
+#[tokio::test]
+async fn control_rejects_an_acl_body_without_the_state_fields() {
+    let (merged, _) = merged_with(Arc::new(EmptyStateTransport));
+
+    let error = InstanceControl::set_acl(&merged, "node-a", AclChange::Reset)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DataError::Control(_)),
+        "an empty ACL body must not read as an empty policy, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn fixture_acl_is_visible_in_the_detail_and_reset_restores_the_startup_policy() {
+    let clock = Arc::new(FixedClock(1_761_436_800_000));
+    let fixture = Arc::new(FixtureSource::new(clock));
+
+    let before = fixture
+        .detail("dns-node-1")
+        .await
+        .unwrap()
+        .runtime
+        .expect("fixture runtime")["acl"]
+        .clone();
+    assert_eq!(before["policy"]["enabled"], true);
+    assert_eq!(before["policy"]["default"], "deny");
+    assert_eq!(before["policy"]["action"], "refuse");
+    assert_eq!(before["denied"], 12);
+    assert_eq!(before["dropped"], 0);
+
+    let set = InstanceControl::set_acl(
+        &*fixture,
+        "dns-node-1",
+        AclChange::Set(AclPolicy {
+            enabled: false,
+            default: AclDefault::Allow,
+            allow: vec![],
+            deny: vec![],
+            action: AclAction::Drop,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (set.denied, set.dropped),
+        (12, 0),
+        "replacing the policy keeps the process-lifetime counters"
+    );
+    let after = fixture
+        .detail("dns-node-1")
+        .await
+        .unwrap()
+        .runtime
+        .expect("fixture runtime")["acl"]
+        .clone();
+    assert_eq!(after["policy"]["enabled"], false);
+    assert_eq!(after["policy"]["default"], "allow");
+    assert_eq!(after["policy"]["action"], "drop");
+
+    let reset = InstanceControl::set_acl(&*fixture, "dns-node-1", AclChange::Reset)
+        .await
+        .unwrap();
+    assert_eq!(reset.policy, test_startup_policy());
+    assert_eq!((reset.denied, reset.dropped), (12, 0));
+}
+
+fn test_startup_policy() -> AclPolicy {
+    AclPolicy {
+        enabled: true,
+        default: AclDefault::Deny,
+        allow: vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()],
+        deny: vec!["203.0.113.0/24".to_string()],
+        action: AclAction::Refuse,
+    }
+}
+
+#[tokio::test]
+async fn fixture_acl_rejects_an_unknown_instance() {
+    let clock = Arc::new(FixedClock(1_761_436_800_000));
+    let fixture = FixtureSource::new(clock);
+
+    let error = InstanceControl::set_acl(&fixture, "missing", AclChange::Reset)
         .await
         .unwrap_err();
     assert!(

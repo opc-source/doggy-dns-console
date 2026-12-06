@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use crate::datasource::{Clock, InstanceControl, InstanceSource, TelemetrySource};
 use crate::domain::{
-    CacheFlush, CacheFlushResult, FailureDetail, FailureFilter, FailureGroup, Instance,
-    InstanceDetail, LogLevelChange, LogLevelState, Overview, Range, host_filter,
+    AclChange, AclState, CacheFlush, CacheFlushResult, FailureDetail, FailureFilter, FailureGroup,
+    Instance, InstanceDetail, LogLevelChange, LogLevelState, Overview, Range, host_filter,
 };
 use crate::error::DataError;
 use crate::evidence::assemble::assemble;
@@ -127,6 +127,18 @@ impl ConsoleService {
                 )
             })?
             .flush_cache(id, flush)
+            .await
+    }
+
+    pub async fn set_acl(&self, id: &str, change: AclChange) -> Result<AclState, DataError> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| {
+                DataError::NotConfigured(
+                    "runtime ACL control is disabled; set MCP_TOKEN to enable it".to_string(),
+                )
+            })?
+            .set_acl(id, change)
             .await
     }
 

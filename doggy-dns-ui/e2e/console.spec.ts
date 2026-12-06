@@ -231,3 +231,23 @@ test('the rail tooltip keeps a CJK label on one line', async ({ page }) => {
   expect(box!.height, 'one text-xs line plus padding stays under 40px').toBeLessThan(40)
   expect(box!.width, 'the four-character label needs more than one glyph').toBeGreaterThan(50)
 })
+
+test('the instance drawer applies and resets the runtime ACL', async ({ page }) => {
+  await page.goto('/instances?windowMinutes=60')
+  await page.getByRole('button', { name: /^dns-node-1\b/ }).click()
+
+  const policy = page.getByTestId('acl-policy')
+  await expect(policy).toHaveText('deny by default · refuse')
+  await expect(page.getByTestId('acl-counters')).toHaveText('12 / 0')
+  await expect(page.getByTestId('acl-allow')).toContainText('10.0.0.0/8')
+
+  await page.getByTestId('acl-enabled').uncheck()
+  await page.getByTestId('acl-action').selectOption('drop')
+  await page.getByTestId('acl-allow-input').fill('10.0.0.0/8\n192.168.0.0/16')
+  await page.getByTestId('acl-apply').click()
+  await expect(policy).toHaveText('disabled · serves everyone')
+
+  await page.getByTestId('acl-reset').click()
+  await expect(policy).toHaveText('deny by default · refuse')
+  await expect(page.getByTestId('acl-deny')).toContainText('203.0.113.0/24')
+})
