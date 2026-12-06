@@ -7,7 +7,7 @@ use doggy_dns_console::api::state::Probe;
 use doggy_dns_console::config::Config;
 use doggy_dns_console::datasource::fixture::FixtureSource;
 use doggy_dns_console::datasource::{FixedClock, InstanceControl, InstanceSource, TelemetrySource};
-use doggy_dns_console::domain::{LogLevelChange, LogLevelState};
+use doggy_dns_console::domain::{AclChange, AclState, LogLevelChange, LogLevelState};
 use doggy_dns_console::error::DataError;
 use doggy_dns_console::server::{AppDeps, build_app};
 use doggy_dns_console::service::ConsoleService;
@@ -49,6 +49,12 @@ impl InstanceControl for FailingControl {
         _id: &str,
         _flush: doggy_dns_console::domain::CacheFlush,
     ) -> Result<doggy_dns_console::domain::CacheFlushResult, DataError> {
+        Err(DataError::Control(
+            "instance dns-node-1 is not reachable at its control endpoint".to_string(),
+        ))
+    }
+
+    async fn set_acl(&self, _id: &str, _change: AclChange) -> Result<AclState, DataError> {
         Err(DataError::Control(
             "instance dns-node-1 is not reachable at its control endpoint".to_string(),
         ))

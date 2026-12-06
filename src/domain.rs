@@ -472,6 +472,73 @@ pub struct CacheFlushResult {
     pub refreshed: Vec<RefreshedName>,
 }
 
+/// Verdict for a client the ACL's allow and deny lists do not name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AclDefault {
+    Allow,
+    #[default]
+    Deny,
+}
+
+/// What the instance does with a query its ACL refuses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AclAction {
+    /// Answer `REFUSED`.
+    #[default]
+    Refuse,
+    /// Drop the query without a response.
+    Drop,
+}
+
+/// Whole policy the instance's `set_acl` tool replaces in one step: `deny` wins
+/// over `allow`, both lists are CIDR blocks, and a disabled policy serves
+/// everyone. Every field defaults like the instance's wire type, so a partial
+/// object is a valid replacement; `deny_unknown_fields` keeps a misspelled key
+/// from silently applying a weaker policy than the caller asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+// No rename: the object is forwarded verbatim to the instance, whose wire
+// spelling is snake_case.
+#[serde(default, deny_unknown_fields)]
+pub struct AclPolicy {
+    pub enabled: bool,
+    pub default: AclDefault,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub action: AclAction,
+}
+
+/// The policy in force plus the counters it has produced since startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AclState {
+    pub policy: AclPolicy,
+    pub denied: u64,
+    pub dropped: u64,
+}
+
+/// One `set_acl` request: replace the whole policy, or restore the startup one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AclChange {
+    Set(AclPolicy),
+    Reset,
+}
+
+impl AclChange {
+    /// Interprets the wire shape shared by the HTTP body and the Copilot tool:
+    /// exactly one of `policy` and `reset = true`. The instance stays
+    /// authoritative for CIDR syntax, as it does for flush names and types.
+    pub fn from_parts(policy: Option<AclPolicy>, reset: Option<bool>) -> Result<Self, String> {
+        match (policy, reset.unwrap_or(false)) {
+            (Some(_), true) => Err("pass either policy or reset, not both".to_string()),
+            (None, false) => Err("pass policy or reset".to_string()),
+            (Some(policy), false) => Ok(Self::Set(policy)),
+            (None, true) => Ok(Self::Reset),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceDetail {

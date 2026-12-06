@@ -10,7 +10,16 @@ import StatusDot from '@/components/StatusDot.vue'
 import TimeRangeControl from '@/components/TimeRangeControl.vue'
 import { apiPost } from '@/api/http'
 import { useInstanceDetail, useInstances } from '@/composables/useInstances'
-import type { CacheFlushResult, FlushStrategy, Instance, LogLevelState } from '@/api/types'
+import type {
+  AclAction,
+  AclDefault,
+  AclPolicy,
+  AclState,
+  CacheFlushResult,
+  FlushStrategy,
+  Instance,
+  LogLevelState,
+} from '@/api/types'
 import {
   DEFAULT_WINDOW_MINUTES,
   parseFilterQuery,
@@ -58,6 +67,23 @@ const flushError = ref<string | null>(null)
 const flushResult = ref<CacheFlushResult | null>(null)
 let flushSeq = 0
 
+const aclEnabledDraft = ref(false)
+const aclDefaultDraft = ref<AclDefault>('deny')
+const aclActionDraft = ref<AclAction>('refuse')
+const aclAllowDraft = ref('')
+const aclDenyDraft = ref('')
+const aclBusy = ref(false)
+const aclError = ref<string | null>(null)
+let aclSeq = 0
+
+function syncAclDraft(state: AclState | null) {
+  aclEnabledDraft.value = state?.policy.enabled ?? false
+  aclDefaultDraft.value = state?.policy.default ?? 'deny'
+  aclActionDraft.value = state?.policy.action ?? 'refuse'
+  aclAllowDraft.value = (state?.policy.allow ?? []).join('\n')
+  aclDenyDraft.value = (state?.policy.deny ?? []).join('\n')
+}
+
 watch(selected, () => {
   // The drawer moved: retire any answer still in flight so A's failure cannot
   // render under B, and release the spinner the closed panel will not show.
@@ -71,6 +97,10 @@ watch(selected, () => {
   flushError.value = null
   flushResult.value = null
   flushBusy.value = false
+  aclSeq += 1
+  aclError.value = null
+  aclBusy.value = false
+  syncAclDraft(null)
 })
 
 const logLevels = computed(() => detail.value?.runtime?.logs ?? null)
@@ -80,6 +110,13 @@ const canControl = computed(
     Boolean(detail.value?.instance.online) &&
     Boolean(detail.value?.instance.mcpReachable),
 )
+// Why the editor is hidden, shared by the three control sections.
+const controlGate = computed(() => {
+  if (canControl.value) return null
+  return detail.value?.controlEnabled
+    ? 'Runtime control needs a reachable MCP endpoint.'
+    : 'Runtime control is disabled; set MCP_TOKEN to enable it.'
+})
 
 async function changeLogLevel(payload: { directives?: string; reset?: boolean }) {
   const current = detail.value
@@ -111,6 +148,64 @@ function applyDirectives() {
 
 function resetLogLevel() {
   void changeLogLevel({ reset: true })
+}
+
+const aclState = computed(() => detail.value?.runtime?.acl ?? null)
+
+// Prefill when the drawer's detail lands (or moves to another instance); an
+// ordinary rerender or range refetch keeps the operator's edits.
+watch(
+  () => (selected.value ? detail.value?.instance.id : null),
+  (id) => {
+    if (id) syncAclDraft(aclState.value)
+  },
+)
+
+function splitAclList(value: string): string[] {
+  return value
+    .split(/[,\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+function aclPolicyDraft(): AclPolicy {
+  return {
+    enabled: aclEnabledDraft.value,
+    default: aclDefaultDraft.value,
+    allow: splitAclList(aclAllowDraft.value),
+    deny: splitAclList(aclDenyDraft.value),
+    action: aclActionDraft.value,
+  }
+}
+
+async function changeAcl(payload: { policy?: AclPolicy; reset?: boolean }) {
+  const current = detail.value
+  if (!current || aclBusy.value) return
+  const seq = ++aclSeq
+  aclBusy.value = true
+  aclError.value = null
+  try {
+    const state = await apiPost<AclState>(
+      `/api/instances/${encodeURIComponent(current.instance.id)}/acl`,
+      payload,
+    )
+    if (seq !== aclSeq) return
+    syncAclDraft(state)
+    await refreshDetail({ silent: true })
+  } catch (cause) {
+    if (seq !== aclSeq) return
+    aclError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (seq === aclSeq) aclBusy.value = false
+  }
+}
+
+function applyAcl() {
+  void changeAcl({ policy: aclPolicyDraft() })
+}
+
+function resetAcl() {
+  void changeAcl({ reset: true })
 }
 
 const flushParsedNames = computed(() =>
@@ -349,11 +444,8 @@ function describeSignal(signal: unknown): string | null {
                     file.
                   </p>
                 </template>
-                <p v-else-if="!detail.controlEnabled" class="mt-2 text-[11px] text-muted">
-                  Runtime control is disabled; set MCP_TOKEN to enable it.
-                </p>
-                <p v-else class="mt-2 text-[11px] text-muted">
-                  Runtime control needs a reachable MCP endpoint.
+                <p v-else-if="controlGate" class="mt-2 text-[11px] text-muted">
+                  {{ controlGate }}
                 </p>
                 <p
                   v-if="logLevelError"
@@ -362,6 +454,137 @@ function describeSignal(signal: unknown): string | null {
                   role="alert"
                 >
                   {{ logLevelError }}
+                </p>
+              </div>
+            </section>
+
+            <section>
+              <h3 class="mb-2 text-[11px] uppercase tracking-[0.14em] text-muted">Access control</h3>
+              <div class="panel p-3">
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <p class="text-[10px] uppercase tracking-wide text-muted">policy</p>
+                    <p class="mono mt-1 text-xs" data-testid="acl-policy" aria-live="polite">
+                      {{
+                        aclState
+                          ? aclState.policy.enabled
+                            ? `${aclState.policy.default} by default · ${aclState.policy.action}`
+                            : 'disabled · serves everyone'
+                          : '—'
+                      }}
+                    </p>
+                  </div>
+                  <div>
+                    <p class="text-[10px] uppercase tracking-wide text-muted">denied / dropped</p>
+                    <p class="mono mt-1 text-xs" data-testid="acl-counters" aria-live="polite">
+                      {{ aclState ? `${aclState.denied} / ${aclState.dropped}` : '—' }}
+                    </p>
+                  </div>
+                </div>
+                <div v-if="aclState" class="mt-2 grid grid-cols-2 gap-2">
+                  <p
+                    class="mono max-h-24 overflow-y-auto break-all text-[11px] text-muted"
+                    data-testid="acl-allow"
+                  >
+                    allow {{ (aclState.policy.allow ?? []).join(', ') || '—' }}
+                  </p>
+                  <p
+                    class="mono max-h-24 overflow-y-auto break-all text-[11px] text-muted"
+                    data-testid="acl-deny"
+                  >
+                    deny {{ (aclState.policy.deny ?? []).join(', ') || '—' }}
+                  </p>
+                </div>
+                <p v-if="!aclState" class="mt-2 text-[11px] text-muted">
+                  MCP did not return an ACL policy.
+                </p>
+                <template v-if="canControl">
+                  <label class="mt-3 flex items-center gap-2 text-[11px] text-muted">
+                    <input
+                      v-model="aclEnabledDraft"
+                      type="checkbox"
+                      data-testid="acl-enabled"
+                      :disabled="aclBusy"
+                    />
+                    enforce this policy
+                  </label>
+                  <div class="mt-2 flex flex-wrap items-center gap-2">
+                    <select
+                      v-model="aclDefaultDraft"
+                      aria-label="Default verdict"
+                      data-testid="acl-default"
+                      class="rounded-lg border border-border bg-surface-2 px-2 py-2 text-xs"
+                      :disabled="aclBusy"
+                    >
+                      <option value="deny">default deny</option>
+                      <option value="allow">default allow</option>
+                    </select>
+                    <select
+                      v-model="aclActionDraft"
+                      aria-label="Refusal action"
+                      data-testid="acl-action"
+                      class="rounded-lg border border-border bg-surface-2 px-2 py-2 text-xs"
+                      :disabled="aclBusy"
+                    >
+                      <option value="refuse">refuse</option>
+                      <option value="drop">drop</option>
+                    </select>
+                    <button
+                      data-testid="acl-apply"
+                      class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-text disabled:opacity-50"
+                      :disabled="aclBusy || !aclState"
+                      @click="applyAcl"
+                    >
+                      Apply
+                    </button>
+                    <button
+                      data-testid="acl-reset"
+                      class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-muted hover:text-text disabled:opacity-50"
+                      :disabled="aclBusy || !aclState"
+                      @click="resetAcl"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                  <div class="mt-2 grid grid-cols-2 gap-2">
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">allow CIDRs</span>
+                      <textarea
+                        v-model="aclAllowDraft"
+                        data-testid="acl-allow-input"
+                        rows="3"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs"
+                        placeholder="10.0.0.0/8"
+                        :disabled="aclBusy"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">deny CIDRs</span>
+                      <textarea
+                        v-model="aclDenyDraft"
+                        data-testid="acl-deny-input"
+                        rows="3"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs"
+                        placeholder="203.0.113.0/24"
+                        :disabled="aclBusy"
+                      />
+                    </label>
+                  </div>
+                  <p class="mt-2 text-[11px] text-muted">
+                    Replaces the whole policy; deny wins over allow. Applies to the next query and
+                    does not write the config file.
+                  </p>
+                </template>
+                <p v-else-if="controlGate" class="mt-2 text-[11px] text-muted">
+                  {{ controlGate }}
+                </p>
+                <p
+                  v-if="aclError"
+                  class="mt-2 text-[11px] text-error"
+                  data-testid="acl-error"
+                  role="alert"
+                >
+                  {{ aclError }}
                 </p>
               </div>
             </section>
@@ -413,11 +636,8 @@ function describeSignal(signal: unknown): string | null {
                     Editable only through Copilot for other record types.
                   </p>
                 </template>
-                <p v-else-if="!detail.controlEnabled" class="text-[11px] text-muted">
-                  Runtime control is disabled; set MCP_TOKEN to enable it.
-                </p>
-                <p v-else class="text-[11px] text-muted">
-                  Runtime control needs a reachable MCP endpoint.
+                <p v-else-if="controlGate" class="text-[11px] text-muted">
+                  {{ controlGate }}
                 </p>
                 <p
                   v-if="flushResult"

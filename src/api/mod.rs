@@ -63,6 +63,7 @@ pub fn business_router(state: ApiState) -> Router {
             "/api/instances/{id}/flush-cache",
             post(instances::flush_cache),
         )
+        .route("/api/instances/{id}/acl", post(instances::set_acl))
         .route("/api/connections", get(connections::connections))
         .with_state(state)
 }

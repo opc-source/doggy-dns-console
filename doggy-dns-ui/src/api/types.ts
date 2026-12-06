@@ -98,9 +98,29 @@ export interface CacheFlushResult {
   refreshed: RefreshedName[]
 }
 
+export type AclDefault = 'allow' | 'deny'
+export type AclAction = 'refuse' | 'drop'
+
+/** The whole policy `set_acl` replaces in one step; deny wins over allow. */
+export interface AclPolicy {
+  enabled: boolean
+  default: AclDefault
+  allow: string[]
+  deny: string[]
+  action: AclAction
+}
+
+/** The policy in force plus the counters it has produced since startup. */
+export interface AclState {
+  policy: AclPolicy
+  denied: number
+  dropped: number
+}
+
 export interface RuntimeStatus {
   signals: Record<string, unknown>
   logs?: LogLevelState | null
+  acl?: AclState | null
 }
 
 export interface InstanceDetail {
@@ -116,7 +136,7 @@ export interface InstanceDetail {
   redactedKeys: string[]
   runtime: RuntimeStatus | null
   /** Whether this console process holds the control-plane credential and may
-   * issue `set_log_level` / `flush_cache`; mirrors
+   * issue `set_log_level` / `flush_cache` / `set_acl`; mirrors
    * `ConsoleService::control_enabled`. */
   controlEnabled: boolean
   /** Failure rows for this host inside the requested bracket; `null` means the

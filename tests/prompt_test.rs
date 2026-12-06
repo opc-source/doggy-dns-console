@@ -55,3 +55,24 @@ fn prompt_governs_the_flush_write_too() {
     assert!(SYSTEM_PROMPT.contains("除此之外"));
     assert!(SYSTEM_PROMPT.contains("不改配置"));
 }
+
+#[test]
+fn prompt_governs_the_acl_write_too() {
+    assert!(SYSTEM_PROMPT.contains("set_instance_acl"));
+    assert!(
+        SYSTEM_PROMPT.contains("整份替换"),
+        "the whole-policy replacement must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("deny 优先"),
+        "the match order must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("runtime.acl"),
+        "the model must read the current policy from the detail"
+    );
+    assert!(SYSTEM_PROMPT.contains("不写配置文件"));
+    // Three named writes, still no general grant.
+    assert!(SYSTEM_PROMPT.contains("除此之外"));
+    assert!(SYSTEM_PROMPT.contains("不改配置"));
+}

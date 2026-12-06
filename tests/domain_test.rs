@@ -1,6 +1,7 @@
 use doggy_dns_console::domain::{
-    AnswerRecord, CacheFlush, CacheFlushResult, FailureFilter, FlushStrategy, MAX_BUCKET_MINUTES,
-    Overview, Range, RefreshedName, Window, XdpPurge, host_filter,
+    AclAction, AclChange, AclDefault, AclPolicy, AnswerRecord, CacheFlush, CacheFlushResult,
+    FailureFilter, FlushStrategy, MAX_BUCKET_MINUTES, Overview, Range, RefreshedName, Window,
+    XdpPurge, host_filter,
 };
 
 #[test]
@@ -342,4 +343,34 @@ fn flush_result_serialises_camel_case_for_the_ui() {
     };
     let value = serde_json::to_value(&cleared).unwrap();
     assert_eq!(value["xdp"]["entriesRemoved"], 12);
+}
+
+#[test]
+fn acl_change_requires_exactly_one_of_policy_and_reset() {
+    let policy = AclPolicy::default();
+    assert!(matches!(
+        AclChange::from_parts(Some(policy.clone()), None),
+        Ok(AclChange::Set(_))
+    ));
+    assert!(matches!(
+        AclChange::from_parts(None, Some(true)),
+        Ok(AclChange::Reset)
+    ));
+    assert!(AclChange::from_parts(Some(policy), Some(true)).is_err());
+    assert!(AclChange::from_parts(None, None).is_err());
+    assert!(AclChange::from_parts(None, Some(false)).is_err());
+}
+
+#[test]
+fn acl_policy_defaults_every_field_like_the_instance() {
+    let policy: AclPolicy = serde_json::from_str("{}").unwrap();
+    assert_eq!(policy, AclPolicy::default());
+    assert!(!policy.enabled);
+    assert_eq!(policy.default, AclDefault::Deny);
+    assert_eq!(policy.action, AclAction::Refuse);
+    assert!(policy.allow.is_empty());
+    assert!(policy.deny.is_empty());
+
+    // A typo'd key must fail instead of silently dropping the rule it names.
+    assert!(serde_json::from_str::<AclPolicy>(r#"{"alow":["10.0.0.0/8"]}"#).is_err());
 }
