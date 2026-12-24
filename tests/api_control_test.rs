@@ -89,6 +89,36 @@ impl InstanceControl for FailingControl {
             "upstream rejected the policy".to_string(),
         ))
     }
+
+    async fn set_rrl(
+        &self,
+        _id: &str,
+        _change: doggy_dns_console::domain::RrlChange,
+    ) -> Result<doggy_dns_console::domain::RrlState, DataError> {
+        Err(DataError::Control(
+            "upstream rejected the policy".to_string(),
+        ))
+    }
+
+    async fn reload_config(
+        &self,
+        _id: &str,
+        _request: doggy_dns_console::domain::ReloadRequest,
+    ) -> Result<doggy_dns_console::domain::ReloadOutcome, DataError> {
+        Err(DataError::Control(
+            "upstream rejected the reload".to_string(),
+        ))
+    }
+
+    async fn explain_query(
+        &self,
+        _id: &str,
+        _query: doggy_dns_console::domain::ExplainQuery,
+    ) -> Result<doggy_dns_console::domain::ExplainResult, DataError> {
+        Err(DataError::Control(
+            "upstream rejected the explanation".to_string(),
+        ))
+    }
 }
 
 fn app_with_failing_control() -> axum::Router {
@@ -127,6 +157,34 @@ impl InstanceControl for RejectingControl {
 
     async fn set_acl(&self, _id: &str, _change: AclChange) -> Result<AclState, DataError> {
         Err(DataError::Invalid("invalid CIDR: bad-cidr".to_string()))
+    }
+
+    async fn set_rrl(
+        &self,
+        _id: &str,
+        _change: doggy_dns_console::domain::RrlChange,
+    ) -> Result<doggy_dns_console::domain::RrlState, DataError> {
+        Err(DataError::Invalid(
+            "rrl.ipv4_prefix_len must be at most 32, got 33".to_string(),
+        ))
+    }
+
+    async fn reload_config(
+        &self,
+        _id: &str,
+        _request: doggy_dns_console::domain::ReloadRequest,
+    ) -> Result<doggy_dns_console::domain::ReloadOutcome, DataError> {
+        Err(DataError::Invalid(
+            "generation changed: expected 1, current 2".to_string(),
+        ))
+    }
+
+    async fn explain_query(
+        &self,
+        _id: &str,
+        _query: doggy_dns_console::domain::ExplainQuery,
+    ) -> Result<doggy_dns_console::domain::ExplainResult, DataError> {
+        Err(DataError::Invalid("invalid client_ip".to_string()))
     }
 }
 
@@ -358,6 +416,9 @@ async fn flush_rejects_the_unsupported_shapes() {
         json!({ "all": true, "recordTypes": ["A"] }),
         json!({ "names": [] }),
         json!({ "names": ["a.example.com"], "recordTypes": [] }),
+        json!({ "names": ["a.example.com"], "view": "internal" }),
+        json!({ "names": ["a.example.com"], "strategy": "refresh", "view": "  " }),
+        json!({ "all": true, "view": "internal" }),
     ] {
         let (status, answer) = post_flush(app_with_control(), "dns-node-1", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
@@ -581,4 +642,394 @@ async fn acl_rejected_by_the_node_is_bad_request() {
             .is_some_and(|message| message.contains("invalid CIDR: bad-cidr")),
         "the node's rejection must reach the caller: {body}"
     );
+}
+
+#[tokio::test]
+async fn flush_refresh_carries_the_view_and_reports_it() {
+    let (status, body) = post_flush(
+        app_with_control(),
+        "dns-node-1",
+        json!({
+            "names": ["a.example.com"],
+            "strategy": "refresh",
+            "view": "internal"
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["strategy"], "refresh");
+    assert_eq!(body["view"], "internal");
+    assert!(body["xdp"].is_null());
+
+    let (status, cleared) = post_flush(
+        app_with_control(),
+        "dns-node-1",
+        json!({ "names": ["a.example.com"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared["view"].is_null());
+}
+
+async fn post_rrl(app: axum::Router, id: &str, body: Value) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/instances/{id}/rrl"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    status_body(response).await
+}
+
+async fn post_raw_rrl(app: axum::Router, id: &str, body: &str) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/instances/{id}/rrl"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    status_body(response).await
+}
+
+#[tokio::test]
+async fn rrl_set_replaces_the_policy_and_the_detail_shows_it() {
+    let app = app_with_control();
+    let (status, body) = post_rrl(
+        app.clone(),
+        "dns-node-1",
+        json!({
+            "policy": {
+                "enabled": true,
+                "positive_per_second": 9,
+                "window_secs": 30,
+                "slip": 3,
+                "log_only": true,
+                "exempt_clients": ["10.0.0.0/8"]
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["policy"]["enabled"], true);
+    assert_eq!(body["policy"]["positive_per_second"], 9);
+    assert_eq!(body["policy"]["window_secs"], 30);
+    assert_eq!(
+        body["policy"]["nodata_per_second"], 5,
+        "missing fields fall back to the instance defaults"
+    );
+    assert_eq!(body["policy"]["exempt_clients"], json!(["10.0.0.0/8"]));
+    assert_eq!(body["overLimit"], 5);
+    assert_eq!(body["candidates"], 1200);
+
+    let detail = detail(app, "dns-node-1").await;
+    assert_eq!(detail["runtime"]["rrl"]["policy"]["positive_per_second"], 9);
+    assert_eq!(detail["configOverrides"], json!(["rrl"]));
+    assert_eq!(detail["reload"]["overrides"], json!(["rrl"]));
+}
+
+#[tokio::test]
+async fn rrl_reset_restores_the_startup_policy() {
+    let app = app_with_control();
+    let (status, _) = post_rrl(
+        app.clone(),
+        "dns-node-1",
+        json!({ "policy": { "enabled": false, "positive_per_second": 99 } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = post_rrl(app.clone(), "dns-node-1", json!({ "reset": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["policy"]["enabled"], true);
+    assert_eq!(body["policy"]["positive_per_second"], 5);
+    assert_eq!(body["policy"]["exempt_clients"], json!(["10.0.0.0/8"]));
+
+    let detail = detail(app, "dns-node-1").await;
+    assert_eq!(detail["configOverrides"], json!([]));
+}
+
+#[tokio::test]
+async fn rrl_rejects_both_and_neither_and_bad_shapes() {
+    for body in [
+        json!({ "policy": { "enabled": true }, "reset": true }),
+        json!({}),
+        json!({ "policy": { "positive_per_second": 9, "reset": true } }),
+    ] {
+        let (status, answer) = post_rrl(app_with_control(), "dns-node-1", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"]["code"], "invalid_request");
+    }
+
+    let (status, answer) = post_rrl(
+        app_with_control(),
+        "dns-node-1",
+        json!({ "policy": { "positive_per_second": 9, "nxdomian_per_second": 3 } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["error"]["code"], "invalid_request");
+
+    for body in ["{\"policy\": 5}", "{\"reset\": \"yes\"}", "not json"] {
+        let (status, answer) = post_raw_rrl(app_with_control(), "dns-node-1", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "invalid_request",
+            "{body}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rrl_error_mapping_covers_gate_unknown_failure_and_rejection() {
+    let (status, body) = post_rrl(
+        app_without_control(),
+        "dns-node-1",
+        json!({ "reset": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "not_configured");
+
+    let (status, body) = post_rrl(app_with_control(), "missing", json!({ "reset": true })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = post_rrl(
+        app_with_failing_control(),
+        "dns-node-1",
+        json!({ "reset": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "mcp_control_failed");
+
+    let (status, body) = post_rrl(
+        app_with_rejecting_control(),
+        "dns-node-1",
+        json!({ "policy": { "ipv4_prefix_len": 33 } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("ipv4_prefix_len")),
+        "{body}"
+    );
+}
+
+async fn post_reload(app: axum::Router, id: &str, body: Value) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/instances/{id}/reload-config"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    status_body(response).await
+}
+
+#[tokio::test]
+async fn reload_config_dry_runs_and_checks_the_expected_generation() {
+    let app = app_with_control();
+    let (status, body) = post_reload(
+        app.clone(),
+        "dns-node-1",
+        json!({ "dryRun": true, "expectedGeneration": 1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"], "unchanged");
+    assert_eq!(body["dryRun"], true);
+    assert_eq!(body["generation"], 1);
+    assert_eq!(body["changes"], json!([]));
+    assert_eq!(body["restartRequired"], json!([]));
+    assert!(body["message"].is_null());
+
+    let (status, body) = post_reload(
+        app.clone(),
+        "dns-node-1",
+        json!({ "dryRun": false, "expectedGeneration": 99 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+
+    let (status, body) = post_reload(app.clone(), "dns-node-1", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["dryRun"], false);
+    assert_eq!(body["result"], "unchanged");
+
+    let detail = detail(app, "dns-node-1").await;
+    assert_eq!(detail["reload"]["lastResult"], "unchanged");
+    assert_eq!(detail["reload"]["generation"], 1);
+}
+
+#[tokio::test]
+async fn reload_config_rejects_malformed_bodies_and_maps_errors() {
+    let response = app_with_control()
+        .oneshot(
+            Request::post("/api/instances/dns-node-1/reload-config")
+                .header("content-type", "application/json")
+                .body(Body::from("{\"dryRun\": \"yes\"}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = status_body(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+
+    let (status, body) = post_reload(app_without_control(), "dns-node-1", json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "not_configured");
+
+    let (status, body) = post_reload(app_with_control(), "missing", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = post_reload(app_with_failing_control(), "dns-node-1", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "mcp_control_failed");
+
+    let (status, body) = post_reload(
+        app_with_rejecting_control(),
+        "dns-node-1",
+        json!({ "expectedGeneration": 1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+}
+
+async fn post_explain(app: axum::Router, id: &str, body: Value) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/instances/{id}/explain-query"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    status_body(response).await
+}
+
+#[tokio::test]
+async fn explain_query_returns_the_nested_camel_case_result() {
+    let (status, body) = post_explain(
+        app_with_control(),
+        "dns-node-1",
+        json!({
+            "name": "api.example.com.",
+            "recordType": "A",
+            "clientIp": "10.0.1.20"
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["query"]["name"], "api.example.com.");
+    assert_eq!(body["query"]["recordType"], "A");
+    assert_eq!(body["query"]["clientIp"], "10.0.1.20");
+    assert_eq!(body["view"], "default");
+    assert_eq!(body["acl"]["decision"], "allow");
+    assert!(body["acl"]["action"].is_null());
+    assert_eq!(body["xdp"]["enabled"], true);
+    assert_eq!(body["route"]["kind"], "native");
+    assert_eq!(body["route"]["cacheInspectable"], false);
+    assert_eq!(body["route"]["reason"], "plugin_not_inspectable");
+    assert!(body["resolution"].is_null());
+    assert!(body["reason"].is_null());
+
+    let (status, resolved) = post_explain(
+        app_with_control(),
+        "dns-node-1",
+        json!({
+            "name": "api.example.com.",
+            "recordType": "a",
+            "clientIp": "10.0.1.20",
+            "resolve": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["query"]["recordType"], "A");
+    assert_eq!(resolved["resolution"]["status"], "NOERROR");
+    assert_eq!(resolved["resolution"]["answeredBy"], "native[0]");
+    assert_eq!(resolved["resolution"]["answers"], 1);
+
+    let (status, denied) = post_explain(
+        app_with_control(),
+        "dns-node-1",
+        json!({
+            "name": "api.example.com.",
+            "recordType": "A",
+            "clientIp": "203.0.113.5"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{denied}");
+    assert_eq!(denied["acl"]["decision"], "deny");
+    assert_eq!(denied["acl"]["action"], "refuse");
+    assert!(denied["route"].is_null());
+    assert!(denied["reason"].is_null());
+}
+
+#[tokio::test]
+async fn explain_query_rejects_bad_requests_and_maps_errors() {
+    for body in [
+        json!({ "name": "", "recordType": "A", "clientIp": "10.0.1.20" }),
+        json!({ "name": "a.example.", "recordType": "", "clientIp": "10.0.1.20" }),
+        json!({ "name": "a.example.", "recordType": "A", "clientIp": "" }),
+        json!({ "name": "a.example.", "recordType": "A", "clientIp": "not-an-ip" }),
+        json!({ "name": "a.example.", "recordType": "AXFR", "clientIp": "10.0.1.20" }),
+        json!({ "name": "a.example.", "recordType": "A" }),
+    ] {
+        let (status, answer) = post_explain(app_with_control(), "dns-node-1", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "invalid_request",
+            "{body}: {answer}"
+        );
+    }
+
+    let response = app_with_control()
+        .oneshot(
+            Request::post("/api/instances/dns-node-1/explain-query")
+                .header("content-type", "application/json")
+                .body(Body::from("not json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = status_body(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+
+    let valid = json!({ "name": "a.example.", "recordType": "A", "clientIp": "10.0.1.20" });
+    let (status, body) = post_explain(app_without_control(), "dns-node-1", valid.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "not_configured");
+
+    let (status, body) = post_explain(app_with_control(), "missing", valid.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) =
+        post_explain(app_with_failing_control(), "dns-node-1", valid.clone()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "mcp_control_failed");
+
+    let (status, body) = post_explain(app_with_rejecting_control(), "dns-node-1", valid).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
 }

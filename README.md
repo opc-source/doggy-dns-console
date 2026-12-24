@@ -3,7 +3,8 @@
 An AI-first operations console for [doggy-dns](../doggy-dns). The dashboard reads
 OpenObserve REST; the copilot uses OpenObserve MCP (allowlisted read-only tools) and the
 doggy-dns instance MCP. The console stays read-only until `MCP_TOKEN` is set — that token also
-unlocks runtime log-level, access-control and response-cache control. No login: bind it to
+unlocks the instance runtime controls: log level, access control, response rate limiting,
+configuration reload, response-cache flush and query explanation. No login: bind it to
 loopback by default.
 
 ## Quick start (no external services)
@@ -18,9 +19,9 @@ cd doggy-dns-ui && bun install && bun run dev
 ```
 
 `CONSOLE_DEMO=1` uses built-in fixtures and a scripted model, so the overview, failure drawer,
-the runtime log-level panel, the access-control policy and the response-cache flush (all
-simulated in-process) and one AI turn work without OpenObserve,
-doggy-dns, or an API key. The production build can be served by the Rust binary:
+the runtime log-level panel, the access-control and RRL policies, configuration reload, the
+response-cache flush, the query explanation (all simulated in-process) and one AI turn work
+without OpenObserve, doggy-dns, or an API key. The production build can be served by the Rust binary:
 
 ```bash
 cd doggy-dns-ui && bun run build
@@ -42,26 +43,31 @@ cd .. && CONSOLE_DEMO=1 cargo run
    address; if the control plane binds a different interface, list that node in
    `MCP_ENDPOINTS` instead. Set `MCP_TOKEN` to the control-plane token. The same
    token is the write switch: with it the console may change each node's runtime
-   log filters, replace its access-control policy and flush its response caches;
-   without it the console is read-only.
+   log filters, replace its access-control and RRL policies, reload its configuration,
+   flush its response caches and explain hypothetical queries; without it the console
+   is read-only.
 5. Optional: set `MCP_ENDPOINTS` (comma separated) to probe extra or
    misconfigured nodes that never reach OpenObserve.
 6. `cargo run`.
 
-The console consumes all seven control-plane tools: the read-only `get_status`, `list_plugins`,
-`get_config` and `get_runtime_status`, plus `set_log_level`, `flush_cache` and `set_acl` when
-`MCP_TOKEN` is set. The instance
-drawer shows pid/status, plugins, the redacted TOML (with the masked keys listed), live signals
-such as Nacos cache size/push freshness and XDP attachment, the current `stdout`/`otlp` log
-filters, and the effective ACL policy with its denied/dropped counters. With the token it can
-apply EnvFilter-style directives or reset them; the change is
-non-destructive, idempotent, affects both outputs and does not survive a restart. The drawer can
-also purge cached answers by zone name (clear or refresh) or entirely, reporting the per-layer
-outcome, and replace the whole ACL policy or reset it to the startup policy, showing the
-`denied`/`dropped` counters since process start. Without the
-token `POST /api/instances/{id}/log-level` answers `503 not_configured`, the drawer says so, and
-the Copilot does not register `set_instance_log_level`, `flush_instance_cache` or
-`set_instance_acl`.
+The console consumes all eleven control-plane tools: the read-only `get_status`, `list_plugins`,
+`get_config`, `get_runtime_status` and `get_reload_status`, plus `set_log_level`, `flush_cache`,
+`set_acl`, `set_rrl`, `reload_config` and `explain_query` when `MCP_TOKEN` is set. The instance
+drawer shows pid/status, plugins, the redacted TOML (with masked keys and runtime overrides
+listed), live signals (Nacos subscriptions, SQL zones, recursive reachability, config delivery,
+XDP attachment), the current `stdout`/`otlp` log filters, the effective ACL policy with its
+`denied`/`dropped` counters, the RRL policy with its `candidates`/`exempt`/`overLimit`/`dropped`/
+`truncated`/`logged` counters, and the reload status (source, generation, last result, overrides).
+With the token it can apply EnvFilter-style directives or reset them (non-destructive, idempotent,
+affects both outputs, does not survive a restart); purge cached answers by name (clear or refresh,
+with an optional refresh view) or entirely, reporting the per-layer outcome and refreshed rows;
+replace the whole ACL or RRL policy or reset each to the startup policy; dry-run or apply a
+configuration reload with an optional expected generation, reporting the field plan, restart
+requirements and message; and explain a hypothetical query (view, ACL verdict, route/SQL cache
+detail and optional active resolution). Without the token the control endpoints answer
+`503 not_configured`, the drawer says so, and the Copilot does not register
+`set_instance_log_level`, `flush_instance_cache`, `set_instance_acl`, `set_instance_rrl`,
+`reload_instance_config` or `explain_instance_query`.
 `MCP_TOKEN` is sent as a bearer token to every probed
 endpoint — static and discovered alike — so anyone able to publish metrics for this OpenObserve
 org can make the console present that token to an address of their choosing; keep the metric
@@ -95,6 +101,9 @@ GET /api/instances/{id}?from=&to=&windowMinutes=
 POST /api/instances/{id}/log-level
 POST /api/instances/{id}/flush-cache
 POST /api/instances/{id}/acl
+POST /api/instances/{id}/rrl
+POST /api/instances/{id}/reload-config
+POST /api/instances/{id}/explain-query
 ```
 
 Both bind the same `RangeQuery` struct (`windowMinutes`, `from`, `to`, epoch
@@ -120,14 +129,17 @@ editor on a console that may write.
 
 `POST /api/instances/{id}/flush-cache` takes exactly one of `{"names": ["a.example.com"], ...}`
 or `{"all": true}`. `names` accepts `recordTypes` (defaults to A, AAAA on the
-node) and `strategy`: `clear` (default) drops entries; `refresh` re-resolves every (name, type)
-through the server and requires `names`, so it never combines with `all` or a full flush. The
-answer reports what each layer did: `{"strategy", "recordTypes", "xdp":
+node) and `strategy`: `clear` (default) drops entries (SQL lazy, native, forward and XDP layers;
+a full flush also includes recursive caches); `refresh` re-resolves every (name, type)
+through the server and requires `names`, so it never combines with `all` or a full flush.
+`view` selects the view a refresh resolves through and is only valid with `refresh` (omitted
+means `default`; never valid with `all` or `clear`), and the answer echoes the view it used. The
+answer reports what each layer did: `{"strategy", "recordTypes", "view", "xdp":
 {"entriesRemoved": n} | null, "resolvers": [...], "refreshed":
 [{"name", "recordType", "status", "answers", "records": [{"name", "recordType", "ttl", "data"}]}]}`
-— `xdp` is `null` when that layer did not run, and each refreshed row carries the RFC
-status mnemonic (NOERROR/NODATA/NXDOMAIN/SERVFAIL/…) with the records it resolved to.
-`{id}` and the same error codes apply as for
+— `view` is `null` and `xdp` is `null` when those layers did not run, and each refreshed row
+carries the RFC status mnemonic (NOERROR/NODATA/NXDOMAIN/SERVFAIL/…) with the records it
+resolved to. `{id}` and the same error codes apply as for
 log-level; a node-side rejection arrives as `400` with the control plane's own message.
 
 `POST /api/instances/{id}/acl` takes exactly one of `{"policy": {...}}` or `{"reset": true}`.
@@ -139,6 +151,37 @@ weaker policy. The answer is the effective state, `{"policy": {...}, "denied": n
 the counters are cumulative since process start and a set or reset does not clear them. `{id}`
 and the same error codes apply as for log-level; the change is runtime-only and never written to
 the config file.
+
+`POST /api/instances/{id}/rrl` takes exactly one of `{"policy": {...}}` or `{"reset": true}`.
+`policy` replaces the whole `[rrl]` policy using the config's snake_case field names
+(`enabled`, `positive_per_second`, `nodata_per_second`, `nxdomain_per_second`,
+`referral_per_second`, `errors_per_second`, `all_per_second`, `bytes_per_second`, `window_secs`,
+`slip`, `ipv4_prefix_len`, `ipv6_prefix_len`, `log_only`, `exempt_clients`, `max_table_size`);
+missing fields fall back to the instance defaults (including `enabled = false`), `0` rates mean
+unlimited, and an unknown key is `400 invalid_request`. The answer is the effective state,
+`{"policy": {...}, "candidates", "exempt", "overLimit", "dropped", "truncated", "logged"}`;
+counters are cumulative since process start. `{id}` and the same error codes apply as for
+log-level; the change is runtime-only and never written to the config file.
+
+`POST /api/instances/{id}/reload-config` takes `{"dryRun": true|false, "expectedGeneration": n}`
+(both optional; `dryRun` defaults to false). `expectedGeneration` fails before acting when the
+running generation differs, and a change during preparation returns `result: "superseded"`.
+The answer is `{"result", "dryRun", "generation", "changes": [{"plugin", "kind", "action",
+"fields", "cache"}], "restartRequired": [...], "message"}` where `result` is one of `planned`,
+`applied`, `unchanged`, `rejected`, `failed`, `restart_required` or `superseded`; a dry run
+validates without changing running state or updating `lastResult`. `{id}` and the same error
+codes apply as for log-level.
+
+`POST /api/instances/{id}/explain-query` takes `{"name", "recordType", "clientIp", "resolve"}`
+(required fields trimmed and rejected when blank; `resolve` defaults to false and, when true,
+performs a real admin resolution that bypasses ACL/RRL and may write caches). The answer mirrors
+the instance's nested shape in camelCase: `query{name, recordType, clientIp}`, `view`,
+`acl{decision, action}`, `xdp{enabled}`, `route` (or `null`) with `plugin`, `kind`,
+`matchedZone`, `authoritative`, `sql{mode, cache{state, remainingTtlSecs}, soaSerial,
+result{status, aa, ra}}` for SQL kinds or `cacheInspectable` and `reason` for others,
+`resolution{status, aa, ra, answeredBy, answers}` (or `null`) and a top-level `reason` for a
+missing route or SQL detail. The console maps `recordType`/`clientIp` to the instance's
+`type`/`client_ip` wire keys. `{id}` and the same error codes apply as for log-level.
 
 `p95` is the worst bucket inside the bracket, not the last point (the telemetry
 layer takes `max` over the sampled series). The trend and p95 queries share one
@@ -411,14 +454,16 @@ backend and the Vite dev server automatically.
 
 ## Boundaries
 
-- Read-mostly: the writes are `set_log_level` (runtime log filters), `flush_cache`
-  (response-cache purge/refresh) and `set_acl` (access-control policy), and only when
-  `MCP_TOKEN` is set. No config writes, DNS mutations, restarts or alert management.
-- Tool failures: a failed control write (`set_instance_log_level`,
-  `flush_instance_cache`, `set_instance_acl`) is returned to the model with a
-  bounded, endpoint-free reason and rendered as an open error card in the Copilot panel;
-  the transport detail (endpoint and upstream body) stays in the console log. Raw
-  OpenObserve tool messages keep ADK's default withholding.
+- Read-mostly: the control-plane operations are `set_log_level` (runtime log filters),
+  `flush_cache` (response-cache purge/refresh), `set_acl` (access-control policy), `set_rrl`
+  (response rate limiting), `reload_config` (validate or re-read the configuration source) and
+  `explain_query` (read-only diagnosis by default; `resolve = true` may write caches), and only
+  when `MCP_TOKEN` is set. No config-file writes, DNS mutations, restarts or alert management.
+- Tool failures: a failed control call (`set_instance_log_level`, `flush_instance_cache`,
+  `set_instance_acl`, `set_instance_rrl`, `reload_instance_config`, `explain_instance_query`)
+  is returned to the model with a bounded, endpoint-free reason and rendered as an open error
+  card in the Copilot panel; the transport detail (endpoint and upstream body) stays in the
+  console log. Raw OpenObserve tool messages keep ADK's default withholding.
 - SQLite stores agent sessions and failure investigation metadata/results
   (`data/console.db`); raw telemetry logs and spans are never copied locally.
 - Failure analysis is read-only (allowlisted OpenObserve tools only) and is

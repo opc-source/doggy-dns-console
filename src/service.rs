@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use crate::datasource::{Clock, InstanceControl, InstanceSource, TelemetrySource};
 use crate::domain::{
-    AclChange, AclState, CacheFlush, CacheFlushResult, FailureDetail, FailureFilter, FailureGroup,
-    Instance, InstanceDetail, LogLevelChange, LogLevelState, Overview, Range, host_filter,
+    AclChange, AclState, CacheFlush, CacheFlushResult, ExplainQuery, ExplainResult, FailureDetail,
+    FailureFilter, FailureGroup, Instance, InstanceDetail, LogLevelChange, LogLevelState, Overview,
+    Range, ReloadOutcome, ReloadRequest, RrlChange, RrlState, host_filter,
 };
 use crate::error::DataError;
 use crate::evidence::assemble::assemble;
@@ -139,6 +140,50 @@ impl ConsoleService {
                 )
             })?
             .set_acl(id, change)
+            .await
+    }
+
+    pub async fn set_rrl(&self, id: &str, change: RrlChange) -> Result<RrlState, DataError> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| {
+                DataError::NotConfigured(
+                    "runtime RRL control is disabled; set MCP_TOKEN to enable it".to_string(),
+                )
+            })?
+            .set_rrl(id, change)
+            .await
+    }
+
+    pub async fn reload_config(
+        &self,
+        id: &str,
+        request: ReloadRequest,
+    ) -> Result<ReloadOutcome, DataError> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| {
+                DataError::NotConfigured(
+                    "configuration reload is disabled; set MCP_TOKEN to enable it".to_string(),
+                )
+            })?
+            .reload_config(id, request)
+            .await
+    }
+
+    pub async fn explain_query(
+        &self,
+        id: &str,
+        query: ExplainQuery,
+    ) -> Result<ExplainResult, DataError> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| {
+                DataError::NotConfigured(
+                    "query explanation is disabled; set MCP_TOKEN to enable it".to_string(),
+                )
+            })?
+            .explain_query(id, query)
             .await
     }
 

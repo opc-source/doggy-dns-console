@@ -385,18 +385,22 @@ pub enum CacheFlush {
         /// `None` leaves the record-type default to the instance.
         record_types: Option<Vec<String>>,
         strategy: FlushStrategy,
+        /// `Some` only with [`FlushStrategy::Refresh`]: the view a refresh
+        /// resolves through. `None` leaves the `default` view to the instance.
+        view: Option<String>,
     },
 }
 
 impl CacheFlush {
     /// Interprets the wire shape shared by the HTTP body and the Copilot
-    /// tool. The instance stays authoritative for name and type syntax; this
-    /// only rejects shapes the control plane cannot honour.
+    /// tool. The instance stays authoritative for name, type and view syntax;
+    /// this only rejects shapes the control plane cannot honour.
     pub fn from_parts(
         names: Option<Vec<String>>,
         all: Option<bool>,
         record_types: Option<Vec<String>>,
         strategy: Option<FlushStrategy>,
+        view: Option<String>,
     ) -> Result<Self, String> {
         let strategy = strategy.unwrap_or_default();
         match (names, all.unwrap_or(false)) {
@@ -409,6 +413,9 @@ impl CacheFlush {
                 if record_types.is_some() {
                     return Err("record_types cannot be combined with all".to_string());
                 }
+                if view.is_some() {
+                    return Err("view cannot be combined with all".to_string());
+                }
                 Ok(Self::All)
             }
             (Some(names), false) => {
@@ -418,10 +425,24 @@ impl CacheFlush {
                 if record_types.as_ref().is_some_and(Vec::is_empty) {
                     return Err("record_types must not be empty".to_string());
                 }
+                let view = match view {
+                    Some(view) => {
+                        if strategy != FlushStrategy::Refresh {
+                            return Err("view requires strategy refresh".to_string());
+                        }
+                        let view = view.trim();
+                        if view.is_empty() {
+                            return Err("view must not be empty".to_string());
+                        }
+                        Some(view.to_string())
+                    }
+                    None => None,
+                };
                 Ok(Self::Names {
                     names,
                     record_types,
                     strategy,
+                    view,
                 })
             }
         }
@@ -466,6 +487,8 @@ pub struct RefreshedName {
 pub struct CacheFlushResult {
     pub strategy: FlushStrategy,
     pub record_types: Vec<String>,
+    /// The view a refresh resolved through; `None` for `clear` and `all`.
+    pub view: Option<String>,
     /// `None` when the XDP layer did not run (disabled, or refresh strategy).
     pub xdp: Option<XdpPurge>,
     pub resolvers: Vec<String>,
@@ -539,6 +562,295 @@ impl AclChange {
     }
 }
 
+/// Whole Response Rate Limiting policy the instance's `set_rrl` tool replaces
+/// in one step. Field names and defaults match the instance's `[rrl]` table
+/// verbatim, so a partial object is completed with the instance defaults and
+/// the expanded 15-field policy is forwarded on the wire. `0` rates mean
+/// unlimited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+// No rename: the object is forwarded verbatim to the instance, whose wire
+// spelling is snake_case.
+#[serde(default, deny_unknown_fields)]
+pub struct RrlPolicy {
+    pub enabled: bool,
+    pub positive_per_second: u32,
+    pub nodata_per_second: u32,
+    pub nxdomain_per_second: u32,
+    pub referral_per_second: u32,
+    pub errors_per_second: u32,
+    pub all_per_second: u32,
+    pub bytes_per_second: u32,
+    pub window_secs: u32,
+    pub slip: u32,
+    pub ipv4_prefix_len: u8,
+    pub ipv6_prefix_len: u8,
+    pub log_only: bool,
+    pub exempt_clients: Vec<String>,
+    pub max_table_size: usize,
+}
+
+impl Default for RrlPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            positive_per_second: 5,
+            nodata_per_second: 5,
+            nxdomain_per_second: 5,
+            referral_per_second: 5,
+            errors_per_second: 5,
+            all_per_second: 0,
+            bytes_per_second: 0,
+            window_secs: 15,
+            slip: 2,
+            ipv4_prefix_len: 24,
+            ipv6_prefix_len: 56,
+            log_only: false,
+            exempt_clients: Vec::new(),
+            max_table_size: 200_000,
+        }
+    }
+}
+
+/// The RRL policy in force plus the counters it has produced since startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RrlState {
+    pub policy: RrlPolicy,
+    pub candidates: u64,
+    pub exempt: u64,
+    /// Every over-limit verdict, `log_only` included.
+    pub over_limit: u64,
+    /// Enforcing drops.
+    pub dropped: u64,
+    /// Enforcing `TC=1` responses.
+    pub truncated: u64,
+    /// `log_only` verdicts.
+    pub logged: u64,
+}
+
+/// One `set_rrl` request: replace the whole policy, or restore the startup one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RrlChange {
+    Set(RrlPolicy),
+    Reset,
+}
+
+impl RrlChange {
+    /// Interprets the wire shape shared by the HTTP body and the Copilot tool:
+    /// exactly one of `policy` and `reset = true`. The instance stays
+    /// authoritative for rate, prefix and CIDR validation.
+    pub fn from_parts(policy: Option<RrlPolicy>, reset: Option<bool>) -> Result<Self, String> {
+        match (policy, reset.unwrap_or(false)) {
+            (Some(_), true) => Err("pass either policy or reset, not both".to_string()),
+            (None, false) => Err("pass policy or reset".to_string()),
+            (Some(policy), false) => Ok(Self::Set(policy)),
+            (None, true) => Ok(Self::Reset),
+        }
+    }
+}
+
+/// One `reload_config` request: validate or apply the current configuration
+/// source, optionally failing when the running generation moved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReloadRequest {
+    pub dry_run: bool,
+    pub expected_generation: Option<u64>,
+}
+
+/// One planned resource or field change, produced by a reload or dry run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedChange {
+    pub plugin: String,
+    pub kind: String,
+    pub action: String,
+    pub fields: Vec<String>,
+    pub cache: String,
+}
+
+/// What one `reload_config` call did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReloadOutcome {
+    /// `planned`, `applied`, `unchanged`, `rejected`, `failed`,
+    /// `restart_required` or `superseded`.
+    pub result: String,
+    pub dry_run: bool,
+    pub generation: u64,
+    pub changes: Vec<PlannedChange>,
+    pub restart_required: Vec<String>,
+    pub message: Option<String>,
+}
+
+/// One `explain_query` request: a hypothetical query and whether to also
+/// perform a real admin resolution that may write caches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainQuery {
+    pub name: String,
+    pub record_type: String,
+    pub client_ip: String,
+    pub resolve: bool,
+}
+
+impl ExplainQuery {
+    /// Trims the required fields and rejects blanks locally; name, type and IP
+    /// syntax stay with the instance, whose `invalid_params` answer is a 400.
+    pub fn new(
+        name: String,
+        record_type: String,
+        client_ip: String,
+        resolve: bool,
+    ) -> Result<Self, String> {
+        let name = name.trim();
+        let record_type = record_type.trim();
+        let client_ip = client_ip.trim();
+        if name.is_empty() {
+            return Err("name must not be empty".to_string());
+        }
+        if record_type.is_empty() {
+            return Err("record type must not be empty".to_string());
+        }
+        if client_ip.is_empty() {
+            return Err("client IP must not be empty".to_string());
+        }
+        Ok(Self {
+            name: name.to_string(),
+            record_type: record_type.to_string(),
+            client_ip: client_ip.to_string(),
+            resolve,
+        })
+    }
+}
+
+/// Verdict for a simulated client: allowed, or denied with the policy action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainDecision {
+    Allow,
+    Deny,
+}
+
+/// What a denied simulated client would receive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainAclAction {
+    Refuse,
+    Drop,
+}
+
+/// SQL lazy cache state the read-only diagnosis observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainCacheState {
+    Hit,
+    Stale,
+    Miss,
+}
+
+impl ExplainCacheState {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "hit" => Some(Self::Hit),
+            "stale" => Some(Self::Stale),
+            "miss" => Some(Self::Miss),
+            _ => None,
+        }
+    }
+}
+
+/// The normalized query the instance explained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainQueryEcho {
+    pub name: String,
+    pub record_type: String,
+    pub client_ip: String,
+}
+
+/// Read-only ACL verdict; `action` is present only when denied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainAcl {
+    pub decision: ExplainDecision,
+    pub action: Option<ExplainAclAction>,
+}
+
+/// Whether the XDP fast path was enabled at startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainXdp {
+    pub enabled: bool,
+}
+
+/// Read-only status determined from SQL state; `aa` and `ra` are 0/1 flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainSqlResult {
+    pub status: String,
+    pub aa: u8,
+    pub ra: u8,
+}
+
+/// One SQL lazy cache observation; `remaining_ttl_secs` is present only on
+/// a hit, and the cache object is absent for snapshot zones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainSqlCache {
+    pub state: ExplainCacheState,
+    pub remaining_ttl_secs: Option<u64>,
+}
+
+/// SQL diagnostic payload; fields stay `null` when the zone is not loaded or
+/// the served zone set is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainSql {
+    pub mode: Option<String>,
+    pub cache: Option<ExplainSqlCache>,
+    pub soa_serial: Option<u32>,
+    pub result: Option<ExplainSqlResult>,
+}
+
+/// The first matching chain entry's routing diagnosis. `sql` carries the SQL
+/// payload; any other kind carries `cache_inspectable` and `reason` from its
+/// `route.<kind>` object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainRoute {
+    pub plugin: String,
+    pub kind: String,
+    pub matched_zone: Option<String>,
+    pub authoritative: Option<bool>,
+    pub sql: Option<ExplainSql>,
+    pub cache_inspectable: Option<bool>,
+    pub reason: Option<String>,
+}
+
+/// Result of the optional active resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainResolution {
+    pub status: String,
+    pub aa: u8,
+    pub ra: u8,
+    pub answered_by: Option<String>,
+    pub answers: u16,
+}
+
+/// One `explain_query` outcome. `reason` is the top-level classification for
+/// a missing route or SQL detail; the nested `route.*.reason` stays separate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainResult {
+    pub query: ExplainQueryEcho,
+    pub view: String,
+    pub acl: ExplainAcl,
+    pub xdp: ExplainXdp,
+    pub route: Option<ExplainRoute>,
+    pub resolution: Option<ExplainResolution>,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceDetail {
@@ -552,9 +864,15 @@ pub struct InstanceDetail {
     pub plugins: Vec<PluginInfo>,
     pub config_toml: Option<String>,
     pub redacted_keys: Vec<String>,
-    /// Raw `get_runtime_status` payload (`{"signals": {...}}`); absent when
-    /// the instance's MCP build predates the tool or the call failed.
+    /// Runtime override names reported by `get_config.overrides`.
+    pub config_overrides: Vec<String>,
+    /// Raw `get_runtime_status` payload (`{"signals": {...}, "logs": ...,
+    /// "acl": ..., "rrl": ...}`); absent when the instance's MCP build
+    /// predates the tool or the call failed.
     pub runtime: Option<Value>,
+    /// Raw `get_reload_status` payload; absent when the instance's MCP build
+    /// predates the tool or the call failed.
+    pub reload: Option<Value>,
     /// Failure rows attributed to this host inside the bracket the caller
     /// asked for. `None` when the telemetry source cannot count them — the
     /// drawer shows an em dash rather than a fabricated zero.

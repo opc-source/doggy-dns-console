@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use crate::datasource::mcp::{McpInstanceSource, Probe};
 use crate::datasource::{Clock, InstanceControl, InstanceSource, TelemetrySource};
 use crate::domain::{
-    AclChange, AclState, CacheFlush, CacheFlushResult, Instance, InstanceDetail, InstanceIdentity,
-    LogLevelChange, LogLevelState, MatchQuality, MatchedInstance, SeenInstance, Window,
+    AclChange, AclState, CacheFlush, CacheFlushResult, ExplainQuery, ExplainResult, Instance,
+    InstanceDetail, InstanceIdentity, LogLevelChange, LogLevelState, MatchQuality, MatchedInstance,
+    ReloadOutcome, ReloadRequest, RrlChange, RrlState, SeenInstance, Window,
 };
 use crate::error::DataError;
 
@@ -235,6 +236,35 @@ impl InstanceControl for MergedInstanceSource {
             .set_acl_at(&self.detail_probes(&seen, id), id, change)
             .await
     }
+
+    async fn set_rrl(&self, id: &str, change: RrlChange) -> Result<RrlState, DataError> {
+        let seen = self.seen().await;
+        self.mcp
+            .set_rrl_at(&self.detail_probes(&seen, id), id, change)
+            .await
+    }
+
+    async fn reload_config(
+        &self,
+        id: &str,
+        request: ReloadRequest,
+    ) -> Result<ReloadOutcome, DataError> {
+        let seen = self.seen().await;
+        self.mcp
+            .reload_config_at(&self.detail_probes(&seen, id), id, request)
+            .await
+    }
+
+    async fn explain_query(
+        &self,
+        id: &str,
+        query: ExplainQuery,
+    ) -> Result<ExplainResult, DataError> {
+        let seen = self.seen().await;
+        self.mcp
+            .explain_query_at(&self.detail_probes(&seen, id), id, query)
+            .await
+    }
 }
 
 /// Exact is only credible once the detail identifies the requested process.
@@ -426,7 +456,9 @@ fn degraded_detail(instance: Instance) -> InstanceDetail {
         plugins: Vec::new(),
         config_toml: None,
         redacted_keys: Vec::new(),
+        config_overrides: Vec::new(),
         runtime: None,
+        reload: None,
         failure_count: None,
     }
 }

@@ -7,8 +7,9 @@ use crate::api::RangeQuery;
 use crate::api::error::ApiError;
 use crate::api::state::ApiState;
 use crate::domain::{
-    AclChange, AclPolicy, AclState, CacheFlush, CacheFlushResult, FlushStrategy, Instance,
-    InstanceDetail, LogLevelChange, LogLevelState,
+    AclChange, AclPolicy, AclState, CacheFlush, CacheFlushResult, ExplainQuery, ExplainResult,
+    FlushStrategy, Instance, InstanceDetail, LogLevelChange, LogLevelState, ReloadOutcome,
+    ReloadRequest, RrlChange, RrlPolicy, RrlState,
 };
 use crate::error::DataError;
 
@@ -42,12 +43,19 @@ pub struct FlushCacheRequest {
     pub all: Option<bool>,
     pub record_types: Option<Vec<String>>,
     pub strategy: Option<FlushStrategy>,
+    pub view: Option<String>,
 }
 
 impl FlushCacheRequest {
     fn into_flush(self) -> Result<CacheFlush, DataError> {
-        CacheFlush::from_parts(self.names, self.all, self.record_types, self.strategy)
-            .map_err(DataError::Invalid)
+        CacheFlush::from_parts(
+            self.names,
+            self.all,
+            self.record_types,
+            self.strategy,
+            self.view,
+        )
+        .map_err(DataError::Invalid)
     }
 }
 
@@ -61,6 +69,57 @@ pub struct AclRequest {
 impl AclRequest {
     fn into_change(self) -> Result<AclChange, DataError> {
         AclChange::from_parts(self.policy, self.reset).map_err(DataError::Invalid)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RrlRequest {
+    pub policy: Option<RrlPolicy>,
+    pub reset: Option<bool>,
+}
+
+impl RrlRequest {
+    fn into_change(self) -> Result<RrlChange, DataError> {
+        RrlChange::from_parts(self.policy, self.reset).map_err(DataError::Invalid)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReloadConfigRequest {
+    #[serde(default)]
+    pub dry_run: bool,
+    pub expected_generation: Option<u64>,
+}
+
+impl ReloadConfigRequest {
+    fn into_request(self) -> ReloadRequest {
+        ReloadRequest {
+            dry_run: self.dry_run,
+            expected_generation: self.expected_generation,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainQueryRequest {
+    pub name: String,
+    pub record_type: String,
+    pub client_ip: String,
+    pub resolve: Option<bool>,
+}
+
+impl ExplainQueryRequest {
+    fn into_query(self) -> Result<ExplainQuery, DataError> {
+        ExplainQuery::new(
+            self.name,
+            self.record_type,
+            self.client_ip,
+            self.resolve.unwrap_or(false),
+        )
+        .map_err(DataError::Invalid)
     }
 }
 
@@ -111,4 +170,38 @@ pub async fn set_acl(
     let Json(request) = payload.map_err(|rejection| DataError::Invalid(rejection.body_text()))?;
     let change = request.into_change()?;
     Ok(Json(state.service.set_acl(&id, change).await?))
+}
+
+pub async fn set_rrl(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    payload: Result<Json<RrlRequest>, JsonRejection>,
+) -> Result<Json<RrlState>, ApiError> {
+    let Json(request) = payload.map_err(|rejection| DataError::Invalid(rejection.body_text()))?;
+    let change = request.into_change()?;
+    Ok(Json(state.service.set_rrl(&id, change).await?))
+}
+
+pub async fn reload_config(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    payload: Result<Json<ReloadConfigRequest>, JsonRejection>,
+) -> Result<Json<ReloadOutcome>, ApiError> {
+    let Json(request) = payload.map_err(|rejection| DataError::Invalid(rejection.body_text()))?;
+    Ok(Json(
+        state
+            .service
+            .reload_config(&id, request.into_request())
+            .await?,
+    ))
+}
+
+pub async fn explain_query(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    payload: Result<Json<ExplainQueryRequest>, JsonRejection>,
+) -> Result<Json<ExplainResult>, ApiError> {
+    let Json(request) = payload.map_err(|rejection| DataError::Invalid(rejection.body_text()))?;
+    let query = request.into_query()?;
+    Ok(Json(state.service.explain_query(&id, query).await?))
 }

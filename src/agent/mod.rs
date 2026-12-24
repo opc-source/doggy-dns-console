@@ -36,7 +36,7 @@ pub fn build_agent(
 ) -> anyhow::Result<Arc<dyn Agent>> {
     let mut builder = LlmAgentBuilder::new("doggy-dns-console")
         .description(
-            "DNS observability copilot for doggy-dns; read-only except runtime log-level, access-control and response-cache control",
+            "DNS observability copilot for doggy-dns; read-only except runtime log-level, access-control, RRL, configuration reload, cache flush and query explanation",
         )
         .instruction(prompt::SYSTEM_PROMPT)
         .model(model)
@@ -56,7 +56,12 @@ pub fn build_agent(
                     .is_some_and(|error| matches!(error.code, "tool.timeout" | "tool.panicked"));
                 let expose = matches!(
                     tool.name(),
-                    "set_instance_log_level" | "flush_instance_cache" | "set_instance_acl"
+                    "set_instance_log_level"
+                        | "flush_instance_cache"
+                        | "set_instance_acl"
+                        | "set_instance_rrl"
+                        | "reload_instance_config"
+                        | "explain_instance_query"
                 ) && !mid_flight;
                 Box::pin(async move {
                     Ok::<Option<serde_json::Value>, AdkError>(

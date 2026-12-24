@@ -1,7 +1,7 @@
 use doggy_dns_console::domain::{
     AclAction, AclChange, AclDefault, AclPolicy, AnswerRecord, CacheFlush, CacheFlushResult,
-    FailureFilter, FlushStrategy, MAX_BUCKET_MINUTES, Overview, Range, RefreshedName, Window,
-    XdpPurge, host_filter,
+    ExplainQuery, FailureFilter, FlushStrategy, MAX_BUCKET_MINUTES, Overview, Range, RefreshedName,
+    RrlChange, RrlPolicy, RrlState, Window, XdpPurge, host_filter,
 };
 
 #[test]
@@ -236,12 +236,13 @@ fn bucket_math_survives_a_bracket_that_never_went_through_checked() {
 #[test]
 fn flush_requires_exactly_one_of_names_and_all() {
     // neither
-    assert!(CacheFlush::from_parts(None, None, None, None).is_err());
-    assert!(CacheFlush::from_parts(None, Some(false), None, None).is_err());
+    assert!(CacheFlush::from_parts(None, None, None, None, None).is_err());
+    assert!(CacheFlush::from_parts(None, Some(false), None, None, None).is_err());
     // both
     let error = CacheFlush::from_parts(
         Some(vec!["a.example.com".to_string()]),
         Some(true),
+        None,
         None,
         None,
     )
@@ -251,21 +252,25 @@ fn flush_requires_exactly_one_of_names_and_all() {
 
 #[test]
 fn flush_all_rejects_the_shapes_it_cannot_honour() {
-    let error =
-        CacheFlush::from_parts(None, Some(true), None, Some(FlushStrategy::Refresh)).unwrap_err();
+    let error = CacheFlush::from_parts(None, Some(true), None, Some(FlushStrategy::Refresh), None)
+        .unwrap_err();
     assert!(error.contains("refresh"), "{error}");
 
-    let error =
-        CacheFlush::from_parts(None, Some(true), Some(vec!["A".to_string()]), None).unwrap_err();
+    let error = CacheFlush::from_parts(None, Some(true), Some(vec!["A".to_string()]), None, None)
+        .unwrap_err();
     assert!(
         error.contains("record_types") || error.contains("record types"),
         "{error}"
     );
+
+    let error = CacheFlush::from_parts(None, Some(true), None, None, Some("internal".to_string()))
+        .unwrap_err();
+    assert!(error.contains("view"), "{error}");
 }
 
 #[test]
 fn flush_names_rejects_empty_payloads() {
-    let error = CacheFlush::from_parts(Some(vec![]), None, None, None).unwrap_err();
+    let error = CacheFlush::from_parts(Some(vec![]), None, None, None, None).unwrap_err();
     assert!(error.contains("names"), "{error}");
 
     let error = CacheFlush::from_parts(
@@ -273,19 +278,63 @@ fn flush_names_rejects_empty_payloads() {
         None,
         Some(vec![]),
         None,
+        None,
     )
     .unwrap_err();
     assert!(error.contains("record"), "{error}");
 }
 
 #[test]
+fn flush_view_requires_refresh_and_must_not_be_empty() {
+    let names = Some(vec!["a.example.com".to_string()]);
+    let error = CacheFlush::from_parts(names.clone(), None, None, None, Some("internal".into()))
+        .unwrap_err();
+    assert!(error.contains("view"), "{error}");
+
+    let error = CacheFlush::from_parts(
+        names.clone(),
+        None,
+        None,
+        Some(FlushStrategy::Refresh),
+        Some("  ".into()),
+    )
+    .unwrap_err();
+    assert!(error.contains("view"), "{error}");
+
+    assert_eq!(
+        CacheFlush::from_parts(
+            names,
+            None,
+            None,
+            Some(FlushStrategy::Refresh),
+            Some(" internal ".into()),
+        )
+        .unwrap(),
+        CacheFlush::Names {
+            names: vec!["a.example.com".to_string()],
+            record_types: None,
+            strategy: FlushStrategy::Refresh,
+            view: Some("internal".to_string()),
+        }
+    );
+}
+
+#[test]
 fn flush_defaults_to_clear_and_keeps_record_types_optional() {
     assert_eq!(
-        CacheFlush::from_parts(Some(vec!["a.example.com".to_string()]), None, None, None).unwrap(),
+        CacheFlush::from_parts(
+            Some(vec!["a.example.com".to_string()]),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
         CacheFlush::Names {
             names: vec!["a.example.com".to_string()],
             record_types: None,
             strategy: FlushStrategy::Clear,
+            view: None,
         }
     );
 }
@@ -308,6 +357,7 @@ fn flush_result_serialises_camel_case_for_the_ui() {
     let result = CacheFlushResult {
         strategy: FlushStrategy::Refresh,
         record_types: vec!["A".to_string()],
+        view: Some("internal".to_string()),
         xdp: None,
         resolvers: vec!["native".to_string()],
         refreshed: vec![RefreshedName {
@@ -326,6 +376,7 @@ fn flush_result_serialises_camel_case_for_the_ui() {
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(value["strategy"], "refresh");
     assert_eq!(value["recordTypes"][0], "A");
+    assert_eq!(value["view"], "internal");
     assert!(value["xdp"].is_null());
     assert_eq!(value["refreshed"][0]["recordType"], "A");
     assert_eq!(value["refreshed"][0]["status"], "NOERROR");
@@ -335,6 +386,7 @@ fn flush_result_serialises_camel_case_for_the_ui() {
     let cleared = CacheFlushResult {
         strategy: FlushStrategy::Clear,
         record_types: vec![],
+        view: None,
         xdp: Some(XdpPurge {
             entries_removed: 12,
         }),
@@ -342,6 +394,7 @@ fn flush_result_serialises_camel_case_for_the_ui() {
         refreshed: vec![],
     };
     let value = serde_json::to_value(&cleared).unwrap();
+    assert!(value["view"].is_null());
     assert_eq!(value["xdp"]["entriesRemoved"], 12);
 }
 
@@ -373,4 +426,81 @@ fn acl_policy_defaults_every_field_like_the_instance() {
 
     // A typo'd key must fail instead of silently dropping the rule it names.
     assert!(serde_json::from_str::<AclPolicy>(r#"{"alow":["10.0.0.0/8"]}"#).is_err());
+}
+
+#[test]
+fn rrl_change_requires_exactly_one_of_policy_and_reset() {
+    let policy = RrlPolicy::default();
+    assert!(matches!(
+        RrlChange::from_parts(Some(policy.clone()), None),
+        Ok(RrlChange::Set(_))
+    ));
+    assert!(matches!(
+        RrlChange::from_parts(None, Some(true)),
+        Ok(RrlChange::Reset)
+    ));
+    assert!(RrlChange::from_parts(Some(policy), Some(true)).is_err());
+    assert!(RrlChange::from_parts(None, None).is_err());
+    assert!(RrlChange::from_parts(None, Some(false)).is_err());
+}
+
+#[test]
+fn rrl_policy_defaults_every_field_like_the_instance() {
+    let policy: RrlPolicy = serde_json::from_str("{}").unwrap();
+    assert_eq!(policy, RrlPolicy::default());
+    assert!(!policy.enabled);
+    assert_eq!(policy.positive_per_second, 5);
+    assert_eq!(policy.nodata_per_second, 5);
+    assert_eq!(policy.nxdomain_per_second, 5);
+    assert_eq!(policy.referral_per_second, 5);
+    assert_eq!(policy.errors_per_second, 5);
+    assert_eq!(policy.all_per_second, 0);
+    assert_eq!(policy.bytes_per_second, 0);
+    assert_eq!(policy.window_secs, 15);
+    assert_eq!(policy.slip, 2);
+    assert_eq!(policy.ipv4_prefix_len, 24);
+    assert_eq!(policy.ipv6_prefix_len, 56);
+    assert!(!policy.log_only);
+    assert!(policy.exempt_clients.is_empty());
+    assert_eq!(policy.max_table_size, 200_000);
+
+    // A typo'd key must fail instead of silently weakening the limiter.
+    assert!(serde_json::from_str::<RrlPolicy>(r#"{"nxdomian_per_second":9}"#).is_err());
+}
+
+#[test]
+fn rrl_state_serialises_camel_case_counters_and_snake_case_policy() {
+    let state = RrlState {
+        policy: RrlPolicy::default(),
+        candidates: 1,
+        exempt: 2,
+        over_limit: 3,
+        dropped: 4,
+        truncated: 5,
+        logged: 6,
+    };
+    let value = serde_json::to_value(&state).unwrap();
+    assert_eq!(value["overLimit"], 3);
+    assert_eq!(value["candidates"], 1);
+    assert_eq!(value["policy"]["positive_per_second"], 5);
+    assert_eq!(value["policy"]["exempt_clients"], serde_json::json!([]));
+    assert_eq!(value["policy"]["max_table_size"], 200_000);
+}
+
+#[test]
+fn explain_query_rejects_blank_required_fields() {
+    assert!(ExplainQuery::new(String::new(), "A".into(), "10.0.0.1".into(), false).is_err());
+    assert!(ExplainQuery::new("a.example.".into(), " ".into(), "10.0.0.1".into(), false).is_err());
+    assert!(ExplainQuery::new("a.example.".into(), "A".into(), String::new(), false).is_err());
+    let query = ExplainQuery::new(
+        " a.example. ".into(),
+        " A ".into(),
+        " 10.0.0.1 ".into(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(query.name, "a.example.");
+    assert_eq!(query.record_type, "A");
+    assert_eq!(query.client_ip, "10.0.0.1");
+    assert!(query.resolve);
 }

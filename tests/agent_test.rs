@@ -137,6 +137,36 @@ impl doggy_dns_console::datasource::InstanceControl for FailingControl {
             "instance dns-node-1 is not reachable at its control endpoint".to_string(),
         ))
     }
+
+    async fn set_rrl(
+        &self,
+        _id: &str,
+        _change: doggy_dns_console::domain::RrlChange,
+    ) -> Result<doggy_dns_console::domain::RrlState, DataError> {
+        Err(DataError::Control(
+            "instance dns-node-1 is not reachable at its control endpoint".to_string(),
+        ))
+    }
+
+    async fn reload_config(
+        &self,
+        _id: &str,
+        _request: doggy_dns_console::domain::ReloadRequest,
+    ) -> Result<doggy_dns_console::domain::ReloadOutcome, DataError> {
+        Err(DataError::Control(
+            "instance dns-node-1 is not reachable at its control endpoint".to_string(),
+        ))
+    }
+
+    async fn explain_query(
+        &self,
+        _id: &str,
+        _query: doggy_dns_console::domain::ExplainQuery,
+    ) -> Result<doggy_dns_console::domain::ExplainResult, DataError> {
+        Err(DataError::Control(
+            "instance dns-node-1 is not reachable at its control endpoint".to_string(),
+        ))
+    }
 }
 
 fn service_with_control(
@@ -257,5 +287,151 @@ async fn the_acl_tool_failure_reaches_the_model_too() {
     assert!(
         request.contains("instance dns-node-1 is not reachable at its control endpoint"),
         "the model request must carry the ACL control failure: {request}"
+    );
+}
+
+#[tokio::test]
+async fn the_rrl_reload_and_explain_tool_failures_reach_the_model_too() {
+    for (name, arguments) in [
+        (
+            "set_instance_rrl",
+            json!({ "instanceId": "dns-node-1", "reset": true }),
+        ),
+        (
+            "reload_instance_config",
+            json!({ "instanceId": "dns-node-1" }),
+        ),
+        (
+            "explain_instance_query",
+            json!({
+                "instanceId": "dns-node-1",
+                "name": "a.example.",
+                "recordType": "A",
+                "clientIp": "10.0.0.1"
+            }),
+        ),
+    ] {
+        let service = service_with_control(Arc::new(FailingControl));
+        let model = Arc::new(ScriptedLlm::new(
+            "test",
+            [
+                ScriptedResponse::function_call(name, arguments),
+                ScriptedResponse::text("操作失败。"),
+            ],
+        ));
+
+        let output = run_scripted(model.clone(), service, "执行操作").await;
+        assert_eq!(output, "操作失败。");
+        let request = second_request_text(&model);
+        assert!(
+            request.contains("instance dns-node-1 is not reachable at its control endpoint"),
+            "{name}: the model request must carry the control failure: {request}"
+        );
+    }
+}
+
+struct StaleReloadControl;
+
+#[async_trait]
+impl doggy_dns_console::datasource::InstanceControl for StaleReloadControl {
+    async fn set_log_level(
+        &self,
+        _id: &str,
+        _change: doggy_dns_console::domain::LogLevelChange,
+    ) -> Result<doggy_dns_console::domain::LogLevelState, DataError> {
+        Err(DataError::Control("unused".to_string()))
+    }
+
+    async fn flush_cache(
+        &self,
+        _id: &str,
+        _flush: doggy_dns_console::domain::CacheFlush,
+    ) -> Result<doggy_dns_console::domain::CacheFlushResult, DataError> {
+        Err(DataError::Control("unused".to_string()))
+    }
+
+    async fn set_acl(
+        &self,
+        _id: &str,
+        _change: doggy_dns_console::domain::AclChange,
+    ) -> Result<doggy_dns_console::domain::AclState, DataError> {
+        Err(DataError::Control("unused".to_string()))
+    }
+
+    async fn set_rrl(
+        &self,
+        _id: &str,
+        _change: doggy_dns_console::domain::RrlChange,
+    ) -> Result<doggy_dns_console::domain::RrlState, DataError> {
+        Err(DataError::Control("unused".to_string()))
+    }
+
+    async fn reload_config(
+        &self,
+        _id: &str,
+        _request: doggy_dns_console::domain::ReloadRequest,
+    ) -> Result<doggy_dns_console::domain::ReloadOutcome, DataError> {
+        Err(DataError::Invalid(
+            "generation changed: expected 1, current 2".to_string(),
+        ))
+    }
+
+    async fn explain_query(
+        &self,
+        _id: &str,
+        _query: doggy_dns_console::domain::ExplainQuery,
+    ) -> Result<doggy_dns_console::domain::ExplainResult, DataError> {
+        Err(DataError::Control("unused".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn the_model_receives_the_invalid_reload_generation_message() {
+    let service = service_with_control(Arc::new(StaleReloadControl));
+    let model = Arc::new(ScriptedLlm::new(
+        "test",
+        [
+            ScriptedResponse::function_call(
+                "reload_instance_config",
+                json!({ "instanceId": "dns-node-1", "expectedGeneration": 1 }),
+            ),
+            ScriptedResponse::text("代次已变化。"),
+        ],
+    ));
+
+    let output = run_scripted(model.clone(), service, "重载配置").await;
+    assert_eq!(output, "代次已变化。");
+    let request = second_request_text(&model);
+    assert!(
+        request.contains("generation changed: expected 1, current 2"),
+        "the model request must carry the stale generation message: {request}"
+    );
+}
+
+#[tokio::test]
+async fn the_model_receives_the_blank_explain_argument_message() {
+    let service = service_with_control(Arc::new(StaleReloadControl));
+    let model = Arc::new(ScriptedLlm::new(
+        "test",
+        [
+            ScriptedResponse::function_call(
+                "explain_instance_query",
+                json!({
+                    "instanceId": "dns-node-1",
+                    "name": "",
+                    "recordType": "A",
+                    "clientIp": "10.0.0.1"
+                }),
+            ),
+            ScriptedResponse::text("缺少查询名。"),
+        ],
+    ));
+
+    let output = run_scripted(model.clone(), service, "解释查询").await;
+    assert_eq!(output, "缺少查询名。");
+    let request = second_request_text(&model);
+    assert!(
+        request.contains("name must not be empty"),
+        "the model request must carry the validation failure: {request}"
     );
 }
