@@ -120,11 +120,14 @@ test('the instance drawer flushes the response cache', async ({ page }) => {
 
   await page.getByTestId('flush-names-input').fill('a.example.com')
   await page.getByTestId('flush-strategy').selectOption('refresh')
+  await page.getByTestId('flush-view-input').fill('internal')
   await page.getByTestId('flush-names').click()
   const result = page.getByTestId('flush-result')
-  // A refresh deletes nothing: the xdp count stays an em dash and the name
-  // comes back once per default record type (A, AAAA).
+  // A refresh deletes nothing: the xdp count stays an em dash, the view it
+  // resolved through is echoed and the name comes back once per default
+  // record type (A, AAAA).
   await expect(result).toContainText('refresh')
+  await expect(result).toContainText('view internal')
   await expect(result).toContainText('xdp −—')
   await expect(result).toContainText('refreshed 2')
   // Each refreshed row names its resolution status and the record it resolved
@@ -250,4 +253,78 @@ test('the instance drawer applies and resets the runtime ACL', async ({ page }) 
   await page.getByTestId('acl-reset').click()
   await expect(policy).toHaveText('deny by default · refuse')
   await expect(page.getByTestId('acl-deny')).toContainText('203.0.113.0/24')
+})
+
+test('the instance drawer applies and resets the runtime RRL policy', async ({ page }) => {
+  await page.goto('/instances?windowMinutes=60')
+  await page.getByRole('button', { name: /^dns-node-1\b/ }).click()
+
+  const policy = page.getByTestId('rrl-policy')
+  await expect(policy).toHaveText('enabled · positive 5/s · slip 2')
+  await expect(page.getByTestId('rrl-counters')).toHaveText('5 / 4')
+  await expect(page.getByTestId('rrl-exempt-clients')).toContainText('10.0.0.0/8')
+
+  await page.getByTestId('rrl-enabled').uncheck()
+  await page.getByTestId('rrl-positive').fill('9')
+  await page.getByTestId('rrl-apply').click()
+  await expect(policy).toHaveText('disabled · unlimited')
+
+  await page.getByTestId('rrl-reset').click()
+  await expect(policy).toHaveText('enabled · positive 5/s · slip 2')
+  await expect(page.getByTestId('rrl-exempt-clients')).toContainText('10.0.0.0/8')
+})
+
+test('the instance drawer dry-runs and reloads the configuration', async ({ page }) => {
+  await page.goto('/instances?windowMinutes=60')
+  await page.getByRole('button', { name: /^dns-node-1\b/ }).click()
+
+  // The demo backend is shared across e2e cases, and every ACL/RRL override
+  // toggle advances its generation, so read the current one instead of
+  // pinning a number another case may have moved.
+  const generation = (await page.getByTestId('reload-generation').innerText()).trim()
+  await expect(page.getByTestId('reload-expected')).toHaveValue(generation)
+
+  await page.getByTestId('reload-dry-run').click()
+  const outcome = page.getByTestId('reload-outcome')
+  await expect(outcome).toContainText('unchanged')
+  await expect(outcome).toContainText(`generation ${generation}`)
+  await expect(outcome).toContainText('dry run')
+
+  await page.getByTestId('reload-expected').fill(String(Number(generation) + 1))
+  await page.getByTestId('reload-dry-run').click()
+  await expect(page.getByTestId('reload-error')).toContainText('generation changed')
+
+  await page.getByTestId('reload-expected').fill(generation)
+  await page.getByTestId('reload-apply').click()
+  await expect(outcome).toContainText('unchanged')
+  await expect(outcome).not.toContainText('applied')
+  await expect(outcome).not.toContainText('dry run')
+  await expect(page.getByTestId('reload-last-result')).toHaveText('unchanged')
+})
+
+test('the instance drawer explains a hypothetical query', async ({ page }) => {
+  await page.goto('/instances?windowMinutes=60')
+  await page.getByRole('button', { name: /^dns-node-1\b/ }).click()
+
+  await page.getByTestId('explain-name').fill('api.example.com.')
+  await page.getByTestId('explain-client-ip').fill('10.0.1.20')
+  await page.getByTestId('explain-run').click()
+
+  const summary = page.getByTestId('explain-summary')
+  await expect(summary).toContainText('api.example.com. A from 10.0.1.20')
+  await expect(summary).toContainText('view default')
+  await expect(summary).toContainText('ACL allow')
+  await expect(page.getByTestId('explain-route')).toContainText('native[0]')
+  await expect(page.getByTestId('explain-route')).toContainText('plugin_not_inspectable')
+  await expect(page.getByTestId('explain-resolution')).toHaveCount(0)
+
+  await page.getByTestId('explain-resolve').check()
+  await page.getByTestId('explain-run').click()
+  await expect(page.getByTestId('explain-resolution')).toContainText('NOERROR')
+  await expect(page.getByTestId('explain-resolution')).toContainText('answered by native[0]')
+
+  await page.getByTestId('explain-client-ip').fill('203.0.113.5')
+  await page.getByTestId('explain-run').click()
+  await expect(summary).toContainText('ACL deny (refuse)')
+  await expect(page.getByTestId('explain-no-route')).toBeVisible()
 })

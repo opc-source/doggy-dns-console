@@ -16,9 +16,14 @@ import type {
   AclPolicy,
   AclState,
   CacheFlushResult,
+  ExplainResult,
   FlushStrategy,
   Instance,
   LogLevelState,
+  ReloadOutcome,
+  ReloadStatus,
+  RrlPolicy,
+  RrlState,
 } from '@/api/types'
 import {
   DEFAULT_WINDOW_MINUTES,
@@ -61,6 +66,7 @@ const logLevelError = ref<string | null>(null)
 let logLevelSeq = 0
 
 const flushNamesDraft = ref('')
+const flushViewDraft = ref('')
 const flushStrategy = ref<FlushStrategy>('clear')
 const flushBusy = ref(false)
 const flushError = ref<string | null>(null)
@@ -76,12 +82,78 @@ const aclBusy = ref(false)
 const aclError = ref<string | null>(null)
 let aclSeq = 0
 
+const rrlEnabledDraft = ref(false)
+const rrlPositiveDraft = ref<number | string>(5)
+const rrlNodataDraft = ref<number | string>(5)
+const rrlNxdomainDraft = ref<number | string>(5)
+const rrlReferralDraft = ref<number | string>(5)
+const rrlErrorsDraft = ref<number | string>(5)
+const rrlAllDraft = ref<number | string>(0)
+const rrlBytesDraft = ref<number | string>(0)
+const rrlWindowDraft = ref<number | string>(15)
+const rrlSlipDraft = ref<number | string>(2)
+const rrlIpv4PrefixDraft = ref<number | string>(24)
+const rrlIpv6PrefixDraft = ref<number | string>(56)
+const rrlMaxTableDraft = ref<number | string>(200_000)
+const rrlLogOnlyDraft = ref(false)
+const rrlExemptDraft = ref('')
+const rrlBusy = ref(false)
+const rrlError = ref<string | null>(null)
+let rrlSeq = 0
+
+const reloadExpectedDraft = ref('')
+const reloadBusy = ref(false)
+const reloadError = ref<string | null>(null)
+const reloadOutcome = ref<ReloadOutcome | null>(null)
+let reloadSeq = 0
+
+const explainNameDraft = ref('')
+const explainTypeDraft = ref('A')
+const explainClientIpDraft = ref('')
+const explainResolveDraft = ref(false)
+const explainBusy = ref(false)
+const explainError = ref<string | null>(null)
+const explainResult = ref<ExplainResult | null>(null)
+let explainSeq = 0
+
 function syncAclDraft(state: AclState | null) {
   aclEnabledDraft.value = state?.policy.enabled ?? false
   aclDefaultDraft.value = state?.policy.default ?? 'deny'
   aclActionDraft.value = state?.policy.action ?? 'refuse'
   aclAllowDraft.value = (state?.policy.allow ?? []).join('\n')
   aclDenyDraft.value = (state?.policy.deny ?? []).join('\n')
+}
+
+function parseRrlField(value: number | string, label: string): number {
+  const text = typeof value === 'number' ? String(value) : value.trim()
+  const number = Number(text)
+  if (text === '' || !Number.isFinite(number) || !Number.isInteger(number) || number < 0) {
+    throw new Error(`${label} must be a non-negative integer`)
+  }
+  return number
+}
+
+function syncRrlDraft(state: RrlState | null) {
+  const policy = state?.policy
+  rrlEnabledDraft.value = policy?.enabled ?? false
+  rrlPositiveDraft.value = policy?.positive_per_second ?? 5
+  rrlNodataDraft.value = policy?.nodata_per_second ?? 5
+  rrlNxdomainDraft.value = policy?.nxdomain_per_second ?? 5
+  rrlReferralDraft.value = policy?.referral_per_second ?? 5
+  rrlErrorsDraft.value = policy?.errors_per_second ?? 5
+  rrlAllDraft.value = policy?.all_per_second ?? 0
+  rrlBytesDraft.value = policy?.bytes_per_second ?? 0
+  rrlWindowDraft.value = policy?.window_secs ?? 15
+  rrlSlipDraft.value = policy?.slip ?? 2
+  rrlIpv4PrefixDraft.value = policy?.ipv4_prefix_len ?? 24
+  rrlIpv6PrefixDraft.value = policy?.ipv6_prefix_len ?? 56
+  rrlMaxTableDraft.value = policy?.max_table_size ?? 200_000
+  rrlLogOnlyDraft.value = policy?.log_only ?? false
+  rrlExemptDraft.value = (policy?.exempt_clients ?? []).join('\n')
+}
+
+function syncReloadDraft(status: ReloadStatus | null) {
+  reloadExpectedDraft.value = status ? String(status.generation) : ''
 }
 
 watch(selected, () => {
@@ -93,6 +165,7 @@ watch(selected, () => {
   logLevelBusy.value = false
   flushSeq += 1
   flushNamesDraft.value = ''
+  flushViewDraft.value = ''
   flushStrategy.value = 'clear'
   flushError.value = null
   flushResult.value = null
@@ -101,6 +174,23 @@ watch(selected, () => {
   aclError.value = null
   aclBusy.value = false
   syncAclDraft(null)
+  rrlSeq += 1
+  rrlError.value = null
+  rrlBusy.value = false
+  syncRrlDraft(null)
+  reloadSeq += 1
+  reloadError.value = null
+  reloadOutcome.value = null
+  reloadBusy.value = false
+  syncReloadDraft(null)
+  explainSeq += 1
+  explainNameDraft.value = ''
+  explainTypeDraft.value = 'A'
+  explainClientIpDraft.value = ''
+  explainResolveDraft.value = false
+  explainError.value = null
+  explainResult.value = null
+  explainBusy.value = false
 })
 
 const logLevels = computed(() => detail.value?.runtime?.logs ?? null)
@@ -208,6 +298,146 @@ function resetAcl() {
   void changeAcl({ reset: true })
 }
 
+const rrlState = computed(() => detail.value?.runtime?.rrl ?? null)
+
+watch(
+  () => (selected.value ? detail.value?.instance.id : null),
+  (id) => {
+    if (id) syncRrlDraft(rrlState.value)
+  },
+)
+
+function rrlPolicyDraft(): RrlPolicy {
+  return {
+    enabled: rrlEnabledDraft.value,
+    positive_per_second: parseRrlField(rrlPositiveDraft.value, 'positive_per_second'),
+    nodata_per_second: parseRrlField(rrlNodataDraft.value, 'nodata_per_second'),
+    nxdomain_per_second: parseRrlField(rrlNxdomainDraft.value, 'nxdomain_per_second'),
+    referral_per_second: parseRrlField(rrlReferralDraft.value, 'referral_per_second'),
+    errors_per_second: parseRrlField(rrlErrorsDraft.value, 'errors_per_second'),
+    all_per_second: parseRrlField(rrlAllDraft.value, 'all_per_second'),
+    bytes_per_second: parseRrlField(rrlBytesDraft.value, 'bytes_per_second'),
+    window_secs: parseRrlField(rrlWindowDraft.value, 'window_secs'),
+    slip: parseRrlField(rrlSlipDraft.value, 'slip'),
+    ipv4_prefix_len: parseRrlField(rrlIpv4PrefixDraft.value, 'ipv4_prefix_len'),
+    ipv6_prefix_len: parseRrlField(rrlIpv6PrefixDraft.value, 'ipv6_prefix_len'),
+    log_only: rrlLogOnlyDraft.value,
+    exempt_clients: splitAclList(rrlExemptDraft.value),
+    max_table_size: parseRrlField(rrlMaxTableDraft.value, 'max_table_size'),
+  }
+}
+
+async function changeRrl(payload: { policy?: RrlPolicy; reset?: boolean }) {
+  const current = detail.value
+  if (!current || rrlBusy.value) return
+  const seq = ++rrlSeq
+  rrlBusy.value = true
+  rrlError.value = null
+  try {
+    const state = await apiPost<RrlState>(
+      `/api/instances/${encodeURIComponent(current.instance.id)}/rrl`,
+      payload,
+    )
+    if (seq !== rrlSeq) return
+    syncRrlDraft(state)
+    await refreshDetail({ silent: true })
+  } catch (cause) {
+    if (seq !== rrlSeq) return
+    rrlError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (seq === rrlSeq) rrlBusy.value = false
+  }
+}
+
+function applyRrl() {
+  let policy: RrlPolicy
+  try {
+    policy = rrlPolicyDraft()
+  } catch (cause) {
+    rrlError.value = cause instanceof Error ? cause.message : String(cause)
+    return
+  }
+  void changeRrl({ policy })
+}
+
+function resetRrl() {
+  void changeRrl({ reset: true })
+}
+
+const reloadStatus = computed<ReloadStatus | null>(() => detail.value?.reload ?? null)
+
+// Re-prefill when the drawer moves or the node reports a new generation (an
+// applied reload or an ACL/RRL/log override refetch); a range refetch keeps
+// the same key, so the operator's edit survives it.
+watch(
+  () =>
+    selected.value
+      ? `${detail.value?.instance.id ?? ''}:${detail.value?.reload?.generation ?? ''}`
+      : null,
+  (key) => {
+    if (key) syncReloadDraft(reloadStatus.value)
+  },
+)
+
+async function runReload(dryRun: boolean) {
+  const current = detail.value
+  if (!current || reloadBusy.value) return
+  const seq = ++reloadSeq
+  reloadBusy.value = true
+  reloadError.value = null
+  reloadOutcome.value = null
+  try {
+    const raw = reloadExpectedDraft.value.trim()
+    const payload: { dryRun: boolean; expectedGeneration?: number } = { dryRun }
+    if (raw !== '') {
+      const expected = Number(raw)
+      if (!Number.isInteger(expected) || expected < 0) {
+        throw new Error('expected generation must be a non-negative integer')
+      }
+      payload.expectedGeneration = expected
+    }
+    const outcome = await apiPost<ReloadOutcome>(
+      `/api/instances/${encodeURIComponent(current.instance.id)}/reload-config`,
+      payload,
+    )
+    if (seq !== reloadSeq) return
+    reloadOutcome.value = outcome
+    if (!dryRun) await refreshDetail({ silent: true })
+  } catch (cause) {
+    if (seq !== reloadSeq) return
+    reloadError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (seq === reloadSeq) reloadBusy.value = false
+  }
+}
+
+async function runExplain() {
+  const current = detail.value
+  if (!current || explainBusy.value) return
+  const seq = ++explainSeq
+  explainBusy.value = true
+  explainError.value = null
+  explainResult.value = null
+  try {
+    const result = await apiPost<ExplainResult>(
+      `/api/instances/${encodeURIComponent(current.instance.id)}/explain-query`,
+      {
+        name: explainNameDraft.value.trim(),
+        recordType: explainTypeDraft.value.trim(),
+        clientIp: explainClientIpDraft.value.trim(),
+        resolve: explainResolveDraft.value,
+      },
+    )
+    if (seq !== explainSeq) return
+    explainResult.value = result
+  } catch (cause) {
+    if (seq !== explainSeq) return
+    explainError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (seq === explainSeq) explainBusy.value = false
+  }
+}
+
 const flushParsedNames = computed(() =>
   flushNamesDraft
     .value
@@ -216,7 +446,12 @@ const flushParsedNames = computed(() =>
     .filter(Boolean),
 )
 
-async function runFlush(payload: { names?: string[]; all?: boolean; strategy?: FlushStrategy }) {
+async function runFlush(payload: {
+  names?: string[]
+  all?: boolean
+  strategy?: FlushStrategy
+  view?: string
+}) {
   const current = detail.value
   if (!current || flushBusy.value) return
   const seq = ++flushSeq
@@ -241,7 +476,13 @@ async function runFlush(payload: { names?: string[]; all?: boolean; strategy?: F
 function flushNames() {
   const names = flushParsedNames.value
   if (!names.length) return
-  void runFlush({ names, strategy: flushStrategy.value })
+  const payload: { names: string[]; strategy: FlushStrategy; view?: string } = {
+    names,
+    strategy: flushStrategy.value,
+  }
+  const view = flushViewDraft.value.trim()
+  if (flushStrategy.value === 'refresh' && view) payload.view = view
+  void runFlush(payload)
 }
 
 function flushAll() {
@@ -257,14 +498,29 @@ function select(instance: Instance) {
 function describeSignal(signal: unknown): string | null {
   if (!signal || typeof signal !== 'object') return null
   const value = signal as Record<string, unknown>
-  if (typeof value.cachedServices === 'number') {
-    const push = value.lastPushSecondsAgo
-    return `cached services ${value.cachedServices} · ${
-      typeof push === 'number' ? `last push ${push}s ago` : 'no push yet'
-    }`
+  if (typeof value.subscribedServices === 'number') {
+    return `subscribed services ${value.subscribedServices}`
   }
   if (typeof value.attached === 'boolean') {
     return value.attached ? 'fast path attached' : 'fast path detached'
+  }
+  if (typeof value.configured === 'number' && typeof value.loaded === 'number') {
+    const down = value.sourceDown === true ? ' · source down' : ''
+    return `zones ${value.loaded}/${value.configured} loaded · refresh failures ${
+      typeof value.refreshFailures === 'number' ? value.refreshFailures : '—'
+    }${down}`
+  }
+  if (typeof value.source === 'string' && typeof value.available === 'boolean') {
+    const flags = [
+      value.available ? 'available' : 'unavailable',
+      value.lkgActive === true ? 'lkg active' : null,
+      value.rejected === true ? 'rejected' : null,
+    ].filter(Boolean)
+    return `config ${value.source} · ${flags.join(' · ')}`
+  }
+  if (typeof value.primed === 'boolean') {
+    const pool = typeof value.pool === 'string' ? ` · pool ${value.pool}` : ''
+    return `recursive ${value.primed ? 'primed' : 'not primed'}${pool}`
   }
   return null
 }
@@ -590,6 +846,262 @@ function describeSignal(signal: unknown): string | null {
             </section>
 
             <section>
+              <h3 class="mb-2 text-[11px] uppercase tracking-[0.14em] text-muted">
+                Response rate limiting
+              </h3>
+              <div class="panel p-3">
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <p class="text-[10px] uppercase tracking-wide text-muted">policy</p>
+                    <p class="mono mt-1 text-xs" data-testid="rrl-policy" aria-live="polite">
+                      {{
+                        rrlState
+                          ? rrlState.policy.enabled
+                            ? `enabled · positive ${rrlState.policy.positive_per_second}/s · slip ${rrlState.policy.slip}`
+                            : 'disabled · unlimited'
+                          : '—'
+                      }}
+                    </p>
+                  </div>
+                  <div>
+                    <p class="text-[10px] uppercase tracking-wide text-muted">over limit / dropped</p>
+                    <p class="mono mt-1 text-xs" data-testid="rrl-counters" aria-live="polite">
+                      {{ rrlState ? `${rrlState.overLimit} / ${rrlState.dropped}` : '—' }}
+                    </p>
+                  </div>
+                </div>
+                <div v-if="rrlState" class="mt-2 grid grid-cols-2 gap-2">
+                  <p
+                    class="mono break-all text-[11px] text-muted"
+                    data-testid="rrl-counters-more"
+                  >
+                    candidates {{ rrlState.candidates }} · exempt {{ rrlState.exempt }} · truncated
+                    {{ rrlState.truncated }} · logged {{ rrlState.logged }}
+                  </p>
+                  <p
+                    class="mono max-h-24 overflow-y-auto break-all text-[11px] text-muted"
+                    data-testid="rrl-exempt-clients"
+                  >
+                    exempt {{ (rrlState.policy.exempt_clients ?? []).join(', ') || '—' }}
+                  </p>
+                </div>
+                <p v-if="!rrlState" class="mt-2 text-[11px] text-muted">
+                  MCP did not return an RRL policy.
+                </p>
+                <template v-if="canControl">
+                  <label class="mt-3 flex items-center gap-2 text-[11px] text-muted">
+                    <input
+                      v-model="rrlEnabledDraft"
+                      type="checkbox"
+                      data-testid="rrl-enabled"
+                      :disabled="rrlBusy"
+                    />
+                    enforce this policy
+                  </label>
+                  <div class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted"
+                        >positive /s</span
+                      >
+                      <input
+                        v-model.number="rrlPositiveDraft"
+                        type="number"
+                        min="0"
+                        data-testid="rrl-positive"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">nodata /s</span>
+                      <input
+                        v-model.number="rrlNodataDraft"
+                        type="number"
+                        min="0"
+                        data-testid="rrl-nodata"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">nxdomain /s</span>
+                      <input
+                        v-model.number="rrlNxdomainDraft"
+                        type="number"
+                        min="0"
+                        data-testid="rrl-nxdomain"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">referral /s</span>
+                      <input
+                        v-model.number="rrlReferralDraft"
+                        type="number"
+                        min="0"
+                        data-testid="rrl-referral"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">errors /s</span>
+                      <input
+                        v-model.number="rrlErrorsDraft"
+                        type="number"
+                        min="0"
+                        data-testid="rrl-errors"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">all /s</span>
+                      <input
+                        v-model.number="rrlAllDraft"
+                        type="number"
+                        min="0"
+                        data-testid="rrl-all"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">bytes /s</span>
+                      <input
+                        v-model.number="rrlBytesDraft"
+                        type="number"
+                        min="0"
+                        data-testid="rrl-bytes"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">window secs</span>
+                      <input
+                        v-model.number="rrlWindowDraft"
+                        type="number"
+                        min="1"
+                        data-testid="rrl-window"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted">slip</span>
+                      <input
+                        v-model.number="rrlSlipDraft"
+                        type="number"
+                        min="0"
+                        data-testid="rrl-slip"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted"
+                        >ipv4 prefix len</span
+                      >
+                      <input
+                        v-model.number="rrlIpv4PrefixDraft"
+                        type="number"
+                        min="0"
+                        max="32"
+                        data-testid="rrl-ipv4-prefix"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted"
+                        >ipv6 prefix len</span
+                      >
+                      <input
+                        v-model.number="rrlIpv6PrefixDraft"
+                        type="number"
+                        min="0"
+                        max="128"
+                        data-testid="rrl-ipv6-prefix"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label class="block">
+                      <span class="text-[10px] uppercase tracking-wide text-muted"
+                        >max table size</span
+                      >
+                      <input
+                        v-model.number="rrlMaxTableDraft"
+                        type="number"
+                        min="1"
+                        data-testid="rrl-max-table-size"
+                        :disabled="rrlBusy"
+                        class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-xs"
+                      />
+                    </label>
+                  </div>
+                  <div class="mt-2 flex flex-wrap items-center gap-3">
+                    <label class="flex items-center gap-2 text-[11px] text-muted">
+                      <input
+                        v-model="rrlLogOnlyDraft"
+                        type="checkbox"
+                        data-testid="rrl-log-only"
+                        :disabled="rrlBusy"
+                      />
+                      log only (count without suppressing)
+                    </label>
+                    <button
+                      data-testid="rrl-apply"
+                      class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-text disabled:opacity-50"
+                      :disabled="rrlBusy || !rrlState"
+                      @click="applyRrl"
+                    >
+                      Apply
+                    </button>
+                    <button
+                      data-testid="rrl-reset"
+                      class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-muted hover:text-text disabled:opacity-50"
+                      :disabled="rrlBusy || !rrlState"
+                      @click="resetRrl"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                  <label class="mt-2 block">
+                    <span class="text-[10px] uppercase tracking-wide text-muted"
+                      >exempt client CIDRs</span
+                    >
+                    <textarea
+                      v-model="rrlExemptDraft"
+                      data-testid="rrl-exempt-input"
+                      rows="1"
+                      class="mono mt-1 w-full rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs"
+                      placeholder="10.0.0.0/8"
+                      :disabled="rrlBusy"
+                    />
+                  </label>
+                  <p class="mt-2 text-[11px] text-muted">
+                    Replaces the whole policy; 0 rate means unlimited. Applies to the next query
+                    and does not write the config file.
+                  </p>
+                </template>
+                <p v-else-if="controlGate" class="mt-2 text-[11px] text-muted">
+                  {{ controlGate }}
+                </p>
+                <p
+                  v-if="rrlError"
+                  class="mt-2 text-[11px] text-error"
+                  data-testid="rrl-error"
+                  role="alert"
+                >
+                  {{ rrlError }}
+                </p>
+              </div>
+            </section>
+
+            <section>
               <h3 class="mb-2 text-[11px] uppercase tracking-[0.14em] text-muted">Response cache flush</h3>
               <div class="panel p-3">
                 <template v-if="canControl">
@@ -613,6 +1125,16 @@ function describeSignal(signal: unknown): string | null {
                       <option value="clear">clear</option>
                       <option value="refresh">refresh</option>
                     </select>
+                    <input
+                      v-if="flushStrategy === 'refresh'"
+                      v-model="flushViewDraft"
+                      aria-label="View to resolve through"
+                      data-testid="flush-view-input"
+                      class="mono w-36 rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs"
+                      placeholder="default"
+                      :disabled="flushBusy"
+                      @keydown.enter="flushNames"
+                    />
                     <button
                       data-testid="flush-names"
                       class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-text disabled:opacity-50"
@@ -631,9 +1153,10 @@ function describeSignal(signal: unknown): string | null {
                     </button>
                   </div>
                   <p class="mt-2 text-[11px] text-muted">
-                    clear drops cached answers (default types A, AAAA); refresh
-                    re-resolves the names instead and keeps the old entry when resolution fails.
-                    Editable only through Copilot for other record types.
+                    clear drops cached answers (default types A, AAAA; SQL lazy, native, forward and
+                    XDP layers; flush all also clears recursive caches); refresh re-resolves the
+                    names through the chosen view instead and keeps the old entry when resolution
+                    fails. Editable only through Copilot for other record types.
                   </p>
                 </template>
                 <p v-else-if="controlGate" class="text-[11px] text-muted">
@@ -645,8 +1168,10 @@ function describeSignal(signal: unknown): string | null {
                   data-testid="flush-result"
                   aria-live="polite"
                 >
-                  {{ flushResult.strategy }} · xdp −{{ flushResult.xdp?.entriesRemoved ?? '—' }} ·
-                  resolvers {{ flushResult.resolvers?.join(', ') || '—' }} · refreshed
+                  {{ flushResult.strategy }} · view {{ flushResult.view ?? '—' }} · xdp −{{
+                    flushResult.xdp?.entriesRemoved ?? '—'
+                  }}
+                  · resolvers {{ flushResult.resolvers?.join(', ') || '—' }} · refreshed
                   {{ flushResult.refreshed?.length ?? 0 }}
                 </p>
                 <ul
@@ -681,6 +1206,278 @@ function describeSignal(signal: unknown): string | null {
             </section>
 
             <section>
+              <h3 class="mb-2 text-[11px] uppercase tracking-[0.14em] text-muted">
+                Configuration reload
+              </h3>
+              <div class="panel p-3">
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <p class="text-[10px] uppercase tracking-wide text-muted">source</p>
+                    <p class="mono mt-1 text-xs" data-testid="reload-source" aria-live="polite">
+                      {{ reloadStatus ? `${reloadStatus.source} · ${reloadStatus.loadedFrom}` : '—' }}
+                    </p>
+                  </div>
+                  <div>
+                    <p class="text-[10px] uppercase tracking-wide text-muted">generation</p>
+                    <p class="mono mt-1 text-xs" data-testid="reload-generation" aria-live="polite">
+                      {{ reloadStatus ? reloadStatus.generation : '—' }}
+                    </p>
+                  </div>
+                  <div>
+                    <p class="text-[10px] uppercase tracking-wide text-muted">last result</p>
+                    <p class="mono mt-1 text-xs" data-testid="reload-last-result" aria-live="polite">
+                      {{ reloadStatus ? (reloadStatus.lastResult ?? '—') : '—' }}
+                    </p>
+                  </div>
+                  <div>
+                    <p class="text-[10px] uppercase tracking-wide text-muted">overrides</p>
+                    <p class="mono mt-1 text-xs" data-testid="reload-overrides" aria-live="polite">
+                      {{ reloadStatus ? (reloadStatus.overrides ?? []).join(', ') || '—' : '—' }}
+                    </p>
+                  </div>
+                </div>
+                <p
+                  v-if="reloadStatus"
+                  class="mono mt-2 text-[11px] text-muted"
+                  data-testid="reload-flags"
+                >
+                  persisted {{ reloadStatus.persisted ? 'yes' : 'no' }} · kernel
+                  {{ reloadStatus.kernelPending ? 'pending' : 'synced' }} ·
+                  {{ reloadStatus.inProgress ? 'in progress' : 'idle' }}
+                </p>
+                <p
+                  v-if="reloadStatus?.lastError"
+                  class="mt-2 text-[11px] text-error"
+                  data-testid="reload-last-error"
+                >
+                  {{ reloadStatus.lastError }}
+                </p>
+                <p v-if="!reloadStatus" class="mt-2 text-[11px] text-muted">
+                  MCP did not return reload status.
+                </p>
+                <template v-if="canControl">
+                  <div class="mt-3 flex flex-wrap items-center gap-2">
+                    <label class="text-[10px] uppercase tracking-wide text-muted">
+                      expected generation
+                      <input
+                        v-model="reloadExpectedDraft"
+                        aria-label="Expected generation"
+                        data-testid="reload-expected"
+                        class="mono mt-1 w-28 rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs"
+                        placeholder="optional"
+                        :disabled="reloadBusy"
+                      />
+                    </label>
+                    <button
+                      data-testid="reload-dry-run"
+                      class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-muted hover:text-text disabled:opacity-50"
+                      :disabled="reloadBusy"
+                      @click="runReload(true)"
+                    >
+                      Dry run
+                    </button>
+                    <button
+                      data-testid="reload-apply"
+                      class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-text disabled:opacity-50"
+                      :disabled="reloadBusy"
+                      @click="runReload(false)"
+                    >
+                      Reload
+                    </button>
+                  </div>
+                  <p class="mt-2 text-[11px] text-muted">
+                    Reads the instance's configuration source; dry run validates and returns the
+                    field plan without changing running state. Never rewrites the config file.
+                  </p>
+                </template>
+                <p v-else-if="controlGate" class="mt-2 text-[11px] text-muted">
+                  {{ controlGate }}
+                </p>
+                <div
+                  v-if="reloadOutcome"
+                  class="mono mt-2 space-y-1 text-[11px]"
+                  data-testid="reload-outcome"
+                  aria-live="polite"
+                >
+                  <p>
+                    {{ reloadOutcome.result }} · generation {{ reloadOutcome.generation
+                    }}{{ reloadOutcome.dryRun ? ' · dry run' : '' }}
+                  </p>
+                  <ul
+                    v-if="reloadOutcome.changes.length"
+                    class="ml-3 list-disc text-muted"
+                    data-testid="reload-changes"
+                  >
+                    <li
+                      v-for="(change, index) in reloadOutcome.changes"
+                      :key="index"
+                      data-testid="reload-change"
+                    >
+                      {{ change.plugin }} · {{ change.kind }} · {{ change.action }} ·
+                      {{ change.fields.join(', ') || '—' }} · cache {{ change.cache }}
+                    </li>
+                  </ul>
+                  <p v-if="reloadOutcome.restartRequired.length" data-testid="reload-restart">
+                    restart required: {{ reloadOutcome.restartRequired.join(', ') }}
+                  </p>
+                  <p v-if="reloadOutcome.message" data-testid="reload-message">
+                    {{ reloadOutcome.message }}
+                  </p>
+                </div>
+                <p
+                  v-if="reloadError"
+                  class="mt-2 text-[11px] text-error"
+                  data-testid="reload-error"
+                  role="alert"
+                >
+                  {{ reloadError }}
+                </p>
+              </div>
+            </section>
+
+            <section>
+              <h3 class="mb-2 text-[11px] uppercase tracking-[0.14em] text-muted">Explain query</h3>
+              <div class="panel p-3">
+                <template v-if="canControl">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <input
+                      v-model="explainNameDraft"
+                      aria-label="Query name"
+                      data-testid="explain-name"
+                      class="mono min-w-0 flex-1 rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs"
+                      placeholder="api.example.com."
+                      :disabled="explainBusy"
+                      @keydown.enter="runExplain"
+                    />
+                    <input
+                      v-model="explainTypeDraft"
+                      aria-label="Record type"
+                      data-testid="explain-type"
+                      class="mono w-20 rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs"
+                      placeholder="A"
+                      :disabled="explainBusy"
+                      @keydown.enter="runExplain"
+                    />
+                    <input
+                      v-model="explainClientIpDraft"
+                      aria-label="Client IP"
+                      data-testid="explain-client-ip"
+                      class="mono w-36 rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs"
+                      placeholder="10.0.1.20"
+                      :disabled="explainBusy"
+                      @keydown.enter="runExplain"
+                    />
+                    <label class="flex items-center gap-2 text-[11px] text-muted">
+                      <input
+                        v-model="explainResolveDraft"
+                        type="checkbox"
+                        data-testid="explain-resolve"
+                        :disabled="explainBusy"
+                      />
+                      resolve
+                    </label>
+                    <button
+                      data-testid="explain-run"
+                      class="focus-ring rounded-lg border border-border bg-surface px-3 py-2 text-xs text-text disabled:opacity-50"
+                      :disabled="
+                        explainBusy ||
+                        !explainNameDraft.trim() ||
+                        !explainTypeDraft.trim() ||
+                        !explainClientIpDraft.trim()
+                      "
+                      @click="runExplain"
+                    >
+                      Explain
+                    </button>
+                  </div>
+                  <p class="mt-2 text-[11px] text-muted">
+                    Read-only diagnosis of a hypothetical query; resolve performs a real admin
+                    resolution (bypasses ACL/RRL and may write caches).
+                  </p>
+                </template>
+                <p v-else-if="controlGate" class="text-[11px] text-muted">
+                  {{ controlGate }}
+                </p>
+                <div
+                  v-if="explainResult"
+                  class="mono mt-2 space-y-1 text-[11px]"
+                  data-testid="explain-result"
+                  aria-live="polite"
+                >
+                  <p data-testid="explain-summary">
+                    {{ explainResult.query.name }} {{ explainResult.query.recordType }} from
+                    {{ explainResult.query.clientIp }} · view {{ explainResult.view }} · ACL
+                    {{ explainResult.acl.decision
+                    }}{{ explainResult.acl.action ? ` (${explainResult.acl.action})` : '' }} · xdp
+                    {{ explainResult.xdp.enabled ? 'enabled' : 'disabled' }}
+                  </p>
+                  <p v-if="explainResult.route" data-testid="explain-route">
+                    route {{ explainResult.route.plugin }} ({{ explainResult.route.kind }}){{
+                      explainResult.route.matchedZone
+                        ? ` · zone ${explainResult.route.matchedZone}`
+                        : ''
+                    }}{{
+                      explainResult.route.authoritative === null
+                        ? ''
+                        : ` · ${explainResult.route.authoritative ? 'authoritative' : 'overlay'}`
+                    }}
+                    <template v-if="explainResult.route.sql">
+                      · sql {{ explainResult.route.sql.mode ?? '—' }} · cache
+                      {{
+                        explainResult.route.sql.cache
+                          ? `${explainResult.route.sql.cache.state}${
+                              explainResult.route.sql.cache.remainingTtlSecs === null
+                                ? ''
+                                : ` (${explainResult.route.sql.cache.remainingTtlSecs}s)`
+                            }`
+                          : '—'
+                      }}
+                      · soa {{ explainResult.route.sql.soaSerial ?? '—' }} ·
+                      {{
+                        explainResult.route.sql.result
+                          ? `${explainResult.route.sql.result.status} aa=${explainResult.route.sql.result.aa} ra=${explainResult.route.sql.result.ra}`
+                          : '—'
+                      }}
+                    </template>
+                    <template v-else>
+                      · cache inspectable
+                      {{
+                        explainResult.route.cacheInspectable === null
+                          ? '—'
+                          : explainResult.route.cacheInspectable
+                            ? 'yes'
+                            : 'no'
+                      }}
+                      <template v-if="explainResult.route.reason">
+                        · {{ explainResult.route.reason }}</template
+                      >
+                    </template>
+                  </p>
+                  <p v-else class="text-muted" data-testid="explain-no-route">no matching route</p>
+                  <p v-if="explainResult.resolution" data-testid="explain-resolution">
+                    resolution {{ explainResult.resolution.status }} · aa={{
+                      explainResult.resolution.aa
+                    }}
+                    ra={{ explainResult.resolution.ra }} · answered by
+                    {{ explainResult.resolution.answeredBy ?? '—' }} ·
+                    {{ explainResult.resolution.answers }} answers
+                  </p>
+                  <p v-if="explainResult.reason" data-testid="explain-reason">
+                    reason {{ explainResult.reason }}
+                  </p>
+                </div>
+                <p
+                  v-if="explainError"
+                  class="mt-2 text-[11px] text-error"
+                  data-testid="explain-error"
+                  role="alert"
+                >
+                  {{ explainError }}
+                </p>
+              </div>
+            </section>
+
+            <section>
               <h3 class="mb-2 text-[11px] uppercase tracking-[0.14em] text-muted">Plugins</h3>
               <div class="space-y-2">
                 <article v-for="plugin in detail.plugins" :key="plugin.order" class="rounded-xl border border-border bg-surface-2/50 p-3">
@@ -698,6 +1495,13 @@ function describeSignal(signal: unknown): string | null {
               <p v-if="detail.redactedKeys.length" class="mb-2 text-[11px] text-muted">
                 {{ detail.redactedKeys.length }} sensitive value(s) redacted:
                 <span class="mono">{{ detail.redactedKeys.join(', ') }}</span>
+              </p>
+              <p
+                v-if="detail.configOverrides?.length"
+                class="mb-2 text-[11px] text-muted"
+                data-testid="config-overrides"
+              >
+                runtime overrides: <span class="mono">{{ detail.configOverrides.join(', ') }}</span>
               </p>
               <ConfigPanel v-if="detail.configToml" :toml="detail.configToml" />
               <p v-else class="text-xs text-muted">MCP did not return config.</p>

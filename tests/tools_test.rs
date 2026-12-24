@@ -2,14 +2,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use doggy_dns_console::agent::tools::{
-    self, FailureArgs, InstanceAclArgs, InstanceArgs, InstanceCacheFlushArgs, InstanceLogLevelArgs,
-    OverviewArgs, TraceArgs,
+    self, FailureArgs, InstanceAclArgs, InstanceArgs, InstanceCacheFlushArgs, InstanceExplainArgs,
+    InstanceLogLevelArgs, InstanceReloadArgs, InstanceRrlArgs, OverviewArgs, TraceArgs,
 };
 use doggy_dns_console::datasource::fixture::FixtureSource;
 use doggy_dns_console::datasource::{FixedClock, InstanceSource, TelemetrySource};
 use doggy_dns_console::domain::{
     AclAction, AclDefault, AclPolicy, FailureDetail, FailureFilter, FailureGroup, FlushStrategy,
-    Overview, Range, SeenInstance, Window,
+    Overview, Range, RrlPolicy, SeenInstance, Window,
 };
 use doggy_dns_console::error::DataError;
 use doggy_dns_console::service::ConsoleService;
@@ -53,6 +53,16 @@ async fn get_overview_tool_returns_service_payload() {
         tools.iter().all(|tool| tool.name() != "set_instance_acl"),
         "a console without a control handle must not advertise the ACL tool"
     );
+    for hidden in [
+        "set_instance_rrl",
+        "reload_instance_config",
+        "explain_instance_query",
+    ] {
+        assert!(
+            tools.iter().all(|tool| tool.name() != hidden),
+            "a console without a control handle must not advertise {hidden}"
+        );
+    }
     let value = tools::get_overview(
         &service,
         OverviewArgs {
@@ -83,6 +93,13 @@ async fn get_instance_detail_tool_returns_live_runtime_and_redactions() {
     assert_eq!(value["pid"], 4242);
     assert_eq!(value["status"], "running");
     assert_eq!(value["runtime"]["signals"]["xdp"]["attached"], true);
+    assert_eq!(
+        value["runtime"]["signals"]["recursive[recursor]"]["primed"],
+        true
+    );
+    assert_eq!(value["runtime"]["rrl"]["policy"]["positive_per_second"], 5);
+    assert_eq!(value["reload"]["generation"], 1);
+    assert_eq!(value["configOverrides"], json!([]));
     assert!(
         value["redactedKeys"]
             .as_array()
@@ -532,7 +549,7 @@ async fn set_instance_log_level_rejects_both_and_neither() {
 async fn set_instance_log_level_tool_is_registered_as_a_write() {
     let service = fixture_service_with_control();
     let tools = tools::build_tools(Arc::new(service));
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 11);
     let tool = tools
         .iter()
         .find(|tool| tool.name() == "set_instance_log_level")
@@ -557,6 +574,7 @@ async fn flush_instance_cache_tool_clears_and_refreshes() {
             all: None,
             record_types: Some(vec!["A".to_string()]),
             strategy: None,
+            view: None,
         },
     )
     .await
@@ -573,6 +591,7 @@ async fn flush_instance_cache_tool_clears_and_refreshes() {
             all: None,
             record_types: Some(vec!["A".to_string()]),
             strategy: Some(FlushStrategy::Refresh),
+            view: None,
         },
     )
     .await
@@ -592,6 +611,7 @@ async fn flush_instance_cache_tool_clears_and_refreshes() {
             all: Some(true),
             record_types: None,
             strategy: None,
+            view: None,
         },
     )
     .await
@@ -621,6 +641,7 @@ async fn flush_instance_cache_rejects_unsupported_shapes() {
                 all,
                 record_types,
                 strategy,
+                view: None,
             },
         )
         .await
@@ -756,5 +777,344 @@ async fn set_instance_acl_tool_is_registered_as_a_write() {
     assert!(
         description.contains("deny wins on overlap"),
         "the match order must be stated: {description}"
+    );
+}
+
+#[tokio::test]
+async fn flush_instance_cache_tool_carries_the_view_only_for_refresh() {
+    let service = fixture_service_with_control();
+    let refreshed = tools::flush_instance_cache(
+        &service,
+        InstanceCacheFlushArgs {
+            instance_id: "dns-node-1".to_string(),
+            names: Some(vec!["a.example.com".to_string()]),
+            all: None,
+            record_types: None,
+            strategy: Some(FlushStrategy::Refresh),
+            view: Some("internal".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreshed["view"], "internal");
+
+    let default = tools::flush_instance_cache(
+        &service,
+        InstanceCacheFlushArgs {
+            instance_id: "dns-node-1".to_string(),
+            names: Some(vec!["a.example.com".to_string()]),
+            all: None,
+            record_types: None,
+            strategy: Some(FlushStrategy::Refresh),
+            view: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(default["view"], "default");
+
+    for (strategy, view) in [
+        (Some(FlushStrategy::Clear), Some("internal".to_string())),
+        (Some(FlushStrategy::Refresh), Some(" ".to_string())),
+    ] {
+        let error = tools::flush_instance_cache(
+            &service,
+            InstanceCacheFlushArgs {
+                instance_id: "dns-node-1".to_string(),
+                names: Some(vec!["a.example.com".to_string()]),
+                all: None,
+                record_types: None,
+                strategy,
+                view,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, DataError::Invalid(_)), "got {error:?}");
+    }
+}
+
+fn rrl_policy() -> RrlPolicy {
+    RrlPolicy {
+        enabled: true,
+        positive_per_second: 9,
+        window_secs: 30,
+        slip: 3,
+        log_only: true,
+        exempt_clients: vec!["10.0.0.0/8".to_string()],
+        ..RrlPolicy::default()
+    }
+}
+
+#[tokio::test]
+async fn set_instance_rrl_tool_applies_and_resets() {
+    let service = fixture_service_with_control();
+    let value = tools::set_instance_rrl(
+        &service,
+        InstanceRrlArgs {
+            instance_id: "dns-node-1".to_string(),
+            policy: Some(rrl_policy()),
+            reset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["policy"]["enabled"], true);
+    assert_eq!(value["policy"]["positive_per_second"], 9);
+    assert_eq!(value["policy"]["window_secs"], 30);
+    assert_eq!(value["policy"]["slip"], 3);
+    assert_eq!(value["policy"]["log_only"], true);
+    assert_eq!(value["policy"]["exempt_clients"], json!(["10.0.0.0/8"]));
+    assert_eq!(value["policy"]["nodata_per_second"], 5);
+    assert_eq!(value["overLimit"], 5);
+    assert_eq!(value["candidates"], 1200);
+
+    let detail = tools::get_instance_detail(
+        &service,
+        InstanceArgs {
+            instance_id: "dns-node-1".to_string(),
+            window_minutes: None,
+            from: None,
+            to: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["runtime"]["rrl"]["policy"]["positive_per_second"], 9);
+    assert_eq!(detail["configOverrides"], json!(["rrl"]));
+
+    let reset = tools::set_instance_rrl(
+        &service,
+        InstanceRrlArgs {
+            instance_id: "dns-node-1".to_string(),
+            policy: None,
+            reset: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reset["policy"]["enabled"], true);
+    assert_eq!(reset["policy"]["positive_per_second"], 5);
+    assert_eq!(reset["policy"]["exempt_clients"], json!(["10.0.0.0/8"]));
+}
+
+#[tokio::test]
+async fn set_instance_rrl_rejects_both_and_neither() {
+    let service = fixture_service_with_control();
+    for (policy, reset) in [(Some(rrl_policy()), Some(true)), (None, None)] {
+        let error = tools::set_instance_rrl(
+            &service,
+            InstanceRrlArgs {
+                instance_id: "dns-node-1".to_string(),
+                policy,
+                reset,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, DataError::Invalid(_)),
+            "expected a rejection, got {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn set_instance_rrl_tool_is_registered_as_a_write() {
+    let service = fixture_service_with_control();
+    let tools = tools::build_tools(Arc::new(service));
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name() == "set_instance_rrl")
+        .expect("set_instance_rrl is registered");
+    assert!(!tool.is_read_only(), "an RRL change is a write");
+    assert!(!tool.is_concurrency_safe(), "writes must run one at a time");
+    let description = tool.description();
+    assert!(
+        description.contains("not the host"),
+        "the tool must demand the exact id: {description}"
+    );
+    assert!(
+        description.contains("replaces the whole policy"),
+        "the replacement semantics must be stated: {description}"
+    );
+    assert!(
+        description.contains("enabled=false"),
+        "the defaults must be stated: {description}"
+    );
+}
+
+#[tokio::test]
+async fn reload_instance_config_tool_dry_runs_and_checks_generation() {
+    let service = fixture_service_with_control();
+    let planned = tools::reload_instance_config(
+        &service,
+        InstanceReloadArgs {
+            instance_id: "dns-node-1".to_string(),
+            dry_run: Some(true),
+            expected_generation: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(planned["result"], "unchanged");
+    assert_eq!(planned["dryRun"], true);
+    assert_eq!(planned["generation"], 1);
+    assert_eq!(planned["changes"], json!([]));
+    assert_eq!(planned["restartRequired"], json!([]));
+    assert!(planned["message"].is_null());
+
+    let stale = tools::reload_instance_config(
+        &service,
+        InstanceReloadArgs {
+            instance_id: "dns-node-1".to_string(),
+            dry_run: Some(true),
+            expected_generation: Some(99),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&stale, DataError::Invalid(message) if message.contains("generation")),
+        "a stale generation must be a model-actionable rejection, got {stale:?}"
+    );
+
+    let applied = tools::reload_instance_config(
+        &service,
+        InstanceReloadArgs {
+            instance_id: "dns-node-1".to_string(),
+            dry_run: None,
+            expected_generation: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied["dryRun"], false);
+
+    let detail = tools::get_instance_detail(
+        &service,
+        InstanceArgs {
+            instance_id: "dns-node-1".to_string(),
+            window_minutes: None,
+            from: None,
+            to: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["reload"]["lastResult"], "unchanged");
+}
+
+#[tokio::test]
+async fn reload_instance_config_tool_is_registered_as_a_write() {
+    let service = fixture_service_with_control();
+    let tools = tools::build_tools(Arc::new(service));
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name() == "reload_instance_config")
+        .expect("reload_instance_config is registered");
+    assert!(!tool.is_read_only(), "a configuration reload is a write");
+    assert!(!tool.is_concurrency_safe(), "writes must run one at a time");
+    let description = tool.description();
+    assert!(
+        description.contains("not the host"),
+        "the tool must demand the exact id: {description}"
+    );
+    assert!(
+        description.contains("dryRun"),
+        "the dry-run switch must be stated: {description}"
+    );
+}
+
+#[tokio::test]
+async fn explain_instance_query_tool_returns_the_route_and_resolution() {
+    let service = fixture_service_with_control();
+    let value = tools::explain_instance_query(
+        &service,
+        InstanceExplainArgs {
+            instance_id: "dns-node-1".to_string(),
+            name: "api.example.com.".to_string(),
+            record_type: "A".to_string(),
+            client_ip: "10.0.1.20".to_string(),
+            resolve: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["query"]["name"], "api.example.com.");
+    assert_eq!(value["query"]["recordType"], "A");
+    assert_eq!(value["view"], "default");
+    assert_eq!(value["acl"]["decision"], "allow");
+    assert_eq!(value["xdp"]["enabled"], true);
+    assert_eq!(value["route"]["kind"], "native");
+    assert_eq!(value["route"]["cacheInspectable"], false);
+    assert_eq!(value["route"]["reason"], "plugin_not_inspectable");
+    assert!(value["resolution"].is_null());
+
+    let resolved = tools::explain_instance_query(
+        &service,
+        InstanceExplainArgs {
+            instance_id: "dns-node-1".to_string(),
+            name: "api.example.com.".to_string(),
+            record_type: "A".to_string(),
+            client_ip: "10.0.1.20".to_string(),
+            resolve: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved["resolution"]["status"], "NOERROR");
+    assert_eq!(resolved["resolution"]["answeredBy"], "native[0]");
+    assert_eq!(resolved["resolution"]["answers"], 1);
+}
+
+#[tokio::test]
+async fn explain_instance_query_rejects_blank_arguments() {
+    let service = fixture_service_with_control();
+    for (name, record_type, client_ip) in [
+        ("", "A", "10.0.1.20"),
+        ("a.example.", "", "10.0.1.20"),
+        ("a.example.", "A", ""),
+    ] {
+        let error = tools::explain_instance_query(
+            &service,
+            InstanceExplainArgs {
+                instance_id: "dns-node-1".to_string(),
+                name: name.to_string(),
+                record_type: record_type.to_string(),
+                client_ip: client_ip.to_string(),
+                resolve: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, DataError::Invalid(_)),
+            "expected a rejection, got {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explain_instance_query_tool_is_registered_as_a_write() {
+    let service = fixture_service_with_control();
+    let tools = tools::build_tools(Arc::new(service));
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name() == "explain_instance_query")
+        .expect("explain_instance_query is registered");
+    assert!(
+        !tool.is_read_only(),
+        "resolve=true may write caches, so the tool is a write"
+    );
+    assert!(!tool.is_concurrency_safe(), "writes must run one at a time");
+    let description = tool.description();
+    assert!(
+        description.contains("not the host"),
+        "the tool must demand the exact id: {description}"
+    );
+    assert!(
+        description.contains("resolve=true"),
+        "the write-capable resolve flag must be stated: {description}"
     );
 }

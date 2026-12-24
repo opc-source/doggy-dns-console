@@ -27,7 +27,7 @@ fn prompt_limits_writes_to_the_explicit_log_level_control() {
     assert!(SYSTEM_PROMPT.contains("get_instance_detail"));
     assert!(SYSTEM_PROMPT.contains("重启即恢复"));
     // The widened surface must not read as a general write grant.
-    assert!(SYSTEM_PROMPT.contains("不改配置"));
+    assert!(SYSTEM_PROMPT.contains("不改写磁盘上的配置文件"));
     assert!(SYSTEM_PROMPT.contains("不写配置文件"));
     // A read-only console does not register the tool; the prompt must say so
     // instead of promising a control the model cannot call.
@@ -53,7 +53,7 @@ fn prompt_governs_the_flush_write_too() {
     );
     // Two named writes, still no general grant.
     assert!(SYSTEM_PROMPT.contains("除此之外"));
-    assert!(SYSTEM_PROMPT.contains("不改配置"));
+    assert!(SYSTEM_PROMPT.contains("不改写磁盘上的配置文件"));
 }
 
 #[test]
@@ -74,5 +74,66 @@ fn prompt_governs_the_acl_write_too() {
     assert!(SYSTEM_PROMPT.contains("不写配置文件"));
     // Three named writes, still no general grant.
     assert!(SYSTEM_PROMPT.contains("除此之外"));
-    assert!(SYSTEM_PROMPT.contains("不改配置"));
+    assert!(SYSTEM_PROMPT.contains("不改写磁盘上的配置文件"));
+}
+
+#[test]
+fn prompt_governs_the_rrl_write_too() {
+    assert!(SYSTEM_PROMPT.contains("set_instance_rrl"));
+    assert!(
+        SYSTEM_PROMPT.contains("runtime.rrl"),
+        "the model must read the current policy from the detail"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("整份替换"),
+        "the whole-policy replacement must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("enabled=false"),
+        "the instance's default fallback must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("overLimit"),
+        "the counters to restate must be named"
+    );
+}
+
+#[test]
+fn prompt_governs_the_reload_write_too() {
+    assert!(SYSTEM_PROMPT.contains("reload_instance_config"));
+    assert!(
+        SYSTEM_PROMPT.contains("expectedGeneration"),
+        "the generation guard must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("dryRun=true"),
+        "the dry-run behavior must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("reload"),
+        "the model must read the reload status from the detail"
+    );
+}
+
+#[test]
+fn prompt_governs_the_explain_query_tool_too() {
+    assert!(SYSTEM_PROMPT.contains("explain_instance_query"));
+    assert!(
+        SYSTEM_PROMPT.contains("resolve=true"),
+        "the write-capable resolve flag must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("clientIp"),
+        "the required argument names must be stated"
+    );
+    assert!(
+        SYSTEM_PROMPT.contains("不要编造路由"),
+        "the model must not guess a missing route"
+    );
+}
+
+#[test]
+fn prompt_mentions_the_flush_view_alignment() {
+    assert!(SYSTEM_PROMPT.contains("view 仅在 refresh 时有效"));
+    assert!(SYSTEM_PROMPT.contains("configOverrides"));
 }

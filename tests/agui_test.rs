@@ -59,6 +59,36 @@ impl InstanceControl for FailingControl {
             "instance dns-node-1 is not reachable at its control endpoint".to_string(),
         ))
     }
+
+    async fn set_rrl(
+        &self,
+        _id: &str,
+        _change: doggy_dns_console::domain::RrlChange,
+    ) -> Result<doggy_dns_console::domain::RrlState, DataError> {
+        Err(DataError::Control(
+            "instance dns-node-1 is not reachable at its control endpoint".to_string(),
+        ))
+    }
+
+    async fn reload_config(
+        &self,
+        _id: &str,
+        _request: doggy_dns_console::domain::ReloadRequest,
+    ) -> Result<doggy_dns_console::domain::ReloadOutcome, DataError> {
+        Err(DataError::Control(
+            "instance dns-node-1 is not reachable at its control endpoint".to_string(),
+        ))
+    }
+
+    async fn explain_query(
+        &self,
+        _id: &str,
+        _query: doggy_dns_console::domain::ExplainQuery,
+    ) -> Result<doggy_dns_console::domain::ExplainResult, DataError> {
+        Err(DataError::Control(
+            "instance dns-node-1 is not reachable at its control endpoint".to_string(),
+        ))
+    }
 }
 
 fn config() -> Config {

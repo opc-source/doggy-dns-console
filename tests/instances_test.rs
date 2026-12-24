@@ -50,16 +50,30 @@ impl InstanceTransport for FakeTransport {
             "get_config" => Ok(json!({
                 "format": "toml",
                 "content": "[server]\nport = 15353\n",
-                "redactedKeys": ["observability.basic_auth.password"]
+                "redactedKeys": ["observability.basic_auth.password"],
+                "overrides": ["acl"]
             })),
             "get_runtime_status" if self.runtime_fails => {
                 Err(DataError::Upstream("tool unavailable".into()))
             }
             "get_runtime_status" => Ok(json!({
                 "signals": {
-                    "nacos.nacos.local": {"cachedServices": 3, "lastPushSecondsAgo": 2},
+                    "nacos[services]": {"subscribedServices": 3},
                     "xdp": {"attached": true}
                 }
+            })),
+            "get_reload_status" => Ok(json!({
+                "source": "local",
+                "loadedFrom": "file",
+                "generation": 4,
+                "lastResult": "applied",
+                "lastRemoteSuccess": null,
+                "lastApplied": 1_761_436_800u64,
+                "inProgress": false,
+                "persisted": true,
+                "kernelPending": false,
+                "overrides": ["acl"],
+                "lastError": null
             })),
             other => Err(DataError::Invalid(format!("unexpected tool {other}"))),
         }
@@ -100,8 +114,14 @@ impl InstanceTransport for BatchingTransport {
             .iter()
             .map(|tool| match *tool {
                 "list_plugins" => Ok(json!({"plugins": []})),
-                "get_config" => Ok(json!({"format": "toml", "content": "", "redactedKeys": []})),
+                "get_config" => Ok(json!({
+                    "format": "toml",
+                    "content": "",
+                    "redactedKeys": [],
+                    "overrides": []
+                })),
                 "get_runtime_status" => Ok(json!({"signals": {}})),
+                "get_reload_status" => Ok(json!({"generation": 1})),
                 other => Err(DataError::Invalid(format!(
                     "unexpected batched call {other}"
                 ))),
@@ -191,7 +211,14 @@ async fn lists_instances_and_reads_plugins() {
     );
     let runtime = detail.runtime.expect("runtime payload");
     assert_eq!(runtime["signals"]["xdp"]["attached"], true);
-    assert_eq!(runtime["signals"]["nacos.nacos.local"]["cachedServices"], 3);
+    assert_eq!(
+        runtime["signals"]["nacos[services]"]["subscribedServices"],
+        3
+    );
+    assert_eq!(detail.config_overrides, vec!["acl".to_string()]);
+    let reload = detail.reload.expect("reload status payload");
+    assert_eq!(reload["generation"], 4);
+    assert_eq!(reload["overrides"], json!(["acl"]));
 }
 
 #[tokio::test]
@@ -218,7 +245,12 @@ async fn detail_batches_auxiliary_tools_into_one_transport_call() {
     assert_eq!(batches.len(), 1);
     assert_eq!(
         batches[0],
-        vec!["list_plugins", "get_config", "get_runtime_status"]
+        vec![
+            "list_plugins",
+            "get_config",
+            "get_runtime_status",
+            "get_reload_status"
+        ]
     );
 }
 

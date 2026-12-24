@@ -137,7 +137,7 @@ async fn instance_detail_exposes_runtime_signals_and_redactions() {
     assert_eq!(body["pid"], 4242);
     assert_eq!(body["status"], "running");
     assert_eq!(
-        body["runtime"]["signals"]["nacos.nacos.local"]["cachedServices"],
+        body["runtime"]["signals"]["nacos[nacos.local]"]["subscribedServices"],
         42
     );
     assert!(

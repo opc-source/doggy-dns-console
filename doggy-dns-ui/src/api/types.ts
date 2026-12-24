@@ -92,6 +92,8 @@ export interface RefreshedName {
 export interface CacheFlushResult {
   strategy: FlushStrategy
   recordTypes: string[]
+  /** The view a refresh resolved through; `null` for `clear` and `all`. */
+  view: string | null
   /** `null` when the XDP layer did not run (disabled, or a refresh). */
   xdp: { entriesRemoved: number } | null
   resolvers: string[]
@@ -117,10 +119,124 @@ export interface AclState {
   dropped: number
 }
 
+/** The whole `[rrl]` policy `set_rrl` replaces in one step; 0 rates are unlimited. */
+export interface RrlPolicy {
+  enabled: boolean
+  positive_per_second: number
+  nodata_per_second: number
+  nxdomain_per_second: number
+  referral_per_second: number
+  errors_per_second: number
+  all_per_second: number
+  bytes_per_second: number
+  window_secs: number
+  slip: number
+  ipv4_prefix_len: number
+  ipv6_prefix_len: number
+  log_only: boolean
+  exempt_clients: string[]
+  max_table_size: number
+}
+
+/** The RRL policy in force plus the process-lifetime counters. */
+export interface RrlState {
+  policy: RrlPolicy
+  candidates: number
+  exempt: number
+  /** Every over-limit verdict, `log_only` included. */
+  overLimit: number
+  dropped: number
+  truncated: number
+  logged: number
+}
+
+export interface ReloadStatus {
+  source: string
+  loadedFrom: string
+  generation: number
+  lastResult: string | null
+  lastRemoteSuccess: number | null
+  lastApplied: number | null
+  inProgress: boolean
+  persisted: boolean
+  kernelPending: boolean
+  overrides: string[]
+  lastError: string | null
+}
+
+export interface PlannedChange {
+  plugin: string
+  kind: string
+  action: string
+  fields: string[]
+  cache: string
+}
+
+export interface ReloadOutcome {
+  result: string
+  dryRun: boolean
+  generation: number
+  changes: PlannedChange[]
+  restartRequired: string[]
+  message: string | null
+}
+
+export type ExplainDecision = 'allow' | 'deny'
+export type ExplainAclAction = 'refuse' | 'drop'
+export type ExplainCacheState = 'hit' | 'stale' | 'miss'
+
+export interface ExplainSqlCache {
+  state: ExplainCacheState
+  remainingTtlSecs: number | null
+}
+
+export interface ExplainSqlResult {
+  status: string
+  aa: number
+  ra: number
+}
+
+export interface ExplainSql {
+  mode: string | null
+  cache: ExplainSqlCache | null
+  soaSerial: number | null
+  result: ExplainSqlResult | null
+}
+
+export interface ExplainRoute {
+  plugin: string
+  kind: string
+  matchedZone: string | null
+  authoritative: boolean | null
+  sql: ExplainSql | null
+  cacheInspectable: boolean | null
+  reason: string | null
+}
+
+export interface ExplainResolution {
+  status: string
+  aa: number
+  ra: number
+  answeredBy: string | null
+  answers: number
+}
+
+/** One `explain_query` outcome; mirrors `ExplainResult`. */
+export interface ExplainResult {
+  query: { name: string; recordType: string; clientIp: string }
+  view: string
+  acl: { decision: ExplainDecision; action: ExplainAclAction | null }
+  xdp: { enabled: boolean }
+  route: ExplainRoute | null
+  resolution: ExplainResolution | null
+  reason: string | null
+}
+
 export interface RuntimeStatus {
   signals: Record<string, unknown>
   logs?: LogLevelState | null
   acl?: AclState | null
+  rrl?: RrlState | null
 }
 
 export interface InstanceDetail {
@@ -134,10 +250,13 @@ export interface InstanceDetail {
   plugins: PluginInfo[]
   configToml: string | null
   redactedKeys: string[]
+  /** Runtime override names reported by `get_config.overrides`. */
+  configOverrides: string[]
   runtime: RuntimeStatus | null
+  /** `get_reload_status` payload; `null` when the tool is unavailable. */
+  reload: ReloadStatus | null
   /** Whether this console process holds the control-plane credential and may
-   * issue `set_log_level` / `flush_cache` / `set_acl`; mirrors
-   * `ConsoleService::control_enabled`. */
+   * issue runtime controls; mirrors `ConsoleService::control_enabled`. */
   controlEnabled: boolean
   /** Failure rows for this host inside the requested bracket; `null` means the
    * telemetry source could not count them — the drawer renders an em dash

@@ -15,8 +15,11 @@ use serde_json::{Value, json};
 use crate::datasource::InstanceSource;
 use crate::domain::{
     AclAction, AclChange, AclDefault, AclPolicy, AclState, AnswerRecord, CacheFlush,
-    CacheFlushResult, FlushStrategy, Instance, InstanceDetail, LogLevelChange, LogLevelState,
-    PluginInfo, RefreshedName, XdpPurge,
+    CacheFlushResult, ExplainAcl, ExplainAclAction, ExplainCacheState, ExplainDecision,
+    ExplainQuery, ExplainQueryEcho, ExplainResolution, ExplainResult, ExplainRoute, ExplainSql,
+    ExplainSqlCache, ExplainSqlResult, ExplainXdp, FlushStrategy, Instance, InstanceDetail,
+    LogLevelChange, LogLevelState, PlannedChange, PluginInfo, RefreshedName, ReloadOutcome,
+    ReloadRequest, RrlChange, RrlPolicy, RrlState, XdpPurge,
 };
 use crate::error::DataError;
 
@@ -395,7 +398,12 @@ impl McpInstanceSource {
             .transport
             .call_tools(
                 &probe.endpoint,
-                &["list_plugins", "get_config", "get_runtime_status"],
+                &[
+                    "list_plugins",
+                    "get_config",
+                    "get_runtime_status",
+                    "get_reload_status",
+                ],
             )
             .await
             .into_iter();
@@ -413,7 +421,21 @@ impl McpInstanceSource {
             .as_ref()
             .map(|value| string_array(value, "redactedKeys"))
             .unwrap_or_default();
+        let config_overrides = match config.as_ref() {
+            Some(value) => match optional_string_list(value, "overrides") {
+                Some(overrides) => overrides,
+                None => {
+                    tracing::warn!(
+                        endpoint = %probe.endpoint,
+                        "mcp get_config overrides is not a list of strings"
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
         let runtime = auxiliary.next().and_then(Result::ok);
+        let reload = auxiliary.next().and_then(Result::ok);
 
         Ok(InstanceDetail {
             instance,
@@ -448,7 +470,9 @@ impl McpInstanceSource {
             plugins,
             config_toml,
             redacted_keys,
+            config_overrides,
             runtime,
+            reload,
             failure_count: None,
         })
     }
@@ -486,6 +510,7 @@ impl McpInstanceSource {
                 names,
                 record_types,
                 strategy,
+                view,
             } => {
                 let mut args = json!({ "names": names });
                 if let Some(record_types) = record_types {
@@ -493,6 +518,9 @@ impl McpInstanceSource {
                 }
                 if *strategy == FlushStrategy::Refresh {
                     args["strategy"] = json!("refresh");
+                }
+                if let Some(view) = view {
+                    args["view"] = json!(view);
                 }
                 args
             }
@@ -523,6 +551,68 @@ impl McpInstanceSource {
             .await?;
         acl_state_from_value(&state).ok_or_else(|| {
             DataError::Control("mcp set_acl returned an unexpected body".to_string())
+        })
+    }
+
+    pub async fn set_rrl_at(
+        &self,
+        probes: &[Probe],
+        id: &str,
+        change: RrlChange,
+    ) -> Result<RrlState, DataError> {
+        let probe = self.control_endpoint(probes, id).await?;
+        let args = match &change {
+            RrlChange::Set(policy) => json!({ "policy": policy }),
+            RrlChange::Reset => json!({ "reset": true }),
+        };
+        let state = self
+            .transport
+            .call_control(&probe.endpoint, "set_rrl", args)
+            .await?;
+        rrl_state_from_value(&state).ok_or_else(|| {
+            DataError::Control("mcp set_rrl returned an unexpected body".to_string())
+        })
+    }
+
+    pub async fn reload_config_at(
+        &self,
+        probes: &[Probe],
+        id: &str,
+        request: ReloadRequest,
+    ) -> Result<ReloadOutcome, DataError> {
+        let probe = self.control_endpoint(probes, id).await?;
+        let mut args = json!({ "dry_run": request.dry_run });
+        if let Some(expected) = request.expected_generation {
+            args["expected_generation"] = json!(expected);
+        }
+        let outcome = self
+            .transport
+            .call_control(&probe.endpoint, "reload_config", args)
+            .await?;
+        reload_outcome_from_value(&outcome).ok_or_else(|| {
+            DataError::Control("mcp reload_config returned an unexpected body".to_string())
+        })
+    }
+
+    pub async fn explain_query_at(
+        &self,
+        probes: &[Probe],
+        id: &str,
+        query: ExplainQuery,
+    ) -> Result<ExplainResult, DataError> {
+        let probe = self.control_endpoint(probes, id).await?;
+        let args = json!({
+            "name": query.name,
+            "type": query.record_type,
+            "client_ip": query.client_ip,
+            "resolve": query.resolve,
+        });
+        let outcome = self
+            .transport
+            .call_control(&probe.endpoint, "explain_query", args)
+            .await?;
+        explain_result_from_value(&outcome).ok_or_else(|| {
+            DataError::Control("mcp explain_query returned an unexpected body".to_string())
         })
     }
 }
@@ -628,6 +718,48 @@ fn string_list(value: &Value, key: &str) -> Option<Vec<String>> {
         .collect()
 }
 
+/// A list older node builds may omit entirely; a present key still has to be
+/// an array of strings, so schema drift is not silently read as "empty".
+fn optional_string_list(value: &Value, key: &str) -> Option<Vec<String>> {
+    match value.get(key) {
+        None => Some(Vec::new()),
+        Some(_) => string_list(value, key),
+    }
+}
+
+fn required_str(value: &Value, key: &str) -> Option<String> {
+    value.get(key)?.as_str().map(ToString::to_string)
+}
+
+/// A key that must be present, with `null` reading as `None`.
+fn nullable_str(value: &Value, key: &str) -> Option<Option<String>> {
+    match value.get(key)? {
+        Value::Null => Some(None),
+        Value::String(text) => Some(Some(text.clone())),
+        _ => None,
+    }
+}
+
+fn required_bool(value: &Value, key: &str) -> Option<bool> {
+    value.get(key)?.as_bool()
+}
+
+fn required_u64(value: &Value, key: &str) -> Option<u64> {
+    value.get(key)?.as_u64()
+}
+
+fn required_u32(value: &Value, key: &str) -> Option<u32> {
+    u32::try_from(required_u64(value, key)?).ok()
+}
+
+fn required_usize(value: &Value, key: &str) -> Option<usize> {
+    usize::try_from(required_u64(value, key)?).ok()
+}
+
+fn required_u8(value: &Value, key: &str) -> Option<u8> {
+    u8::try_from(required_u64(value, key)?).ok()
+}
+
 /// Parses the `set_acl` body, which the control plane emits in snake_case. A
 /// body missing any policy field or counter is malformed: an unknown enum value
 /// must not read as the default verdict or action.
@@ -662,6 +794,11 @@ fn flush_result_from_value(value: &Value) -> Option<CacheFlushResult> {
         "clear" => FlushStrategy::Clear,
         "refresh" => FlushStrategy::Refresh,
         _ => return None,
+    };
+    let view = match value.get("view") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(view)) => Some(view.clone()),
+        Some(_) => return None,
     };
     let xdp = match value.get("xdp")? {
         Value::Null => None,
@@ -699,9 +836,223 @@ fn flush_result_from_value(value: &Value) -> Option<CacheFlushResult> {
     Some(CacheFlushResult {
         strategy,
         record_types: string_array(value, "record_types"),
+        view,
         xdp,
         resolvers: string_array(value, "resolvers"),
         refreshed,
+    })
+}
+
+/// Parses the `set_rrl` / `get_runtime_status.rrl` body: `policy` in
+/// snake_case with every field required, counters in camelCase.
+fn rrl_policy_from_value(value: &Value) -> Option<RrlPolicy> {
+    value.as_object()?;
+    Some(RrlPolicy {
+        enabled: required_bool(value, "enabled")?,
+        positive_per_second: required_u32(value, "positive_per_second")?,
+        nodata_per_second: required_u32(value, "nodata_per_second")?,
+        nxdomain_per_second: required_u32(value, "nxdomain_per_second")?,
+        referral_per_second: required_u32(value, "referral_per_second")?,
+        errors_per_second: required_u32(value, "errors_per_second")?,
+        all_per_second: required_u32(value, "all_per_second")?,
+        bytes_per_second: required_u32(value, "bytes_per_second")?,
+        window_secs: required_u32(value, "window_secs")?,
+        slip: required_u32(value, "slip")?,
+        ipv4_prefix_len: required_u8(value, "ipv4_prefix_len")?,
+        ipv6_prefix_len: required_u8(value, "ipv6_prefix_len")?,
+        log_only: required_bool(value, "log_only")?,
+        exempt_clients: string_list(value, "exempt_clients")?,
+        max_table_size: required_usize(value, "max_table_size")?,
+    })
+}
+
+fn rrl_state_from_value(value: &Value) -> Option<RrlState> {
+    value.as_object()?;
+    Some(RrlState {
+        policy: rrl_policy_from_value(value.get("policy")?)?,
+        candidates: required_u64(value, "candidates")?,
+        exempt: required_u64(value, "exempt")?,
+        over_limit: required_u64(value, "overLimit")?,
+        dropped: required_u64(value, "dropped")?,
+        truncated: required_u64(value, "truncated")?,
+        logged: required_u64(value, "logged")?,
+    })
+}
+
+fn planned_change_from_value(value: &Value) -> Option<PlannedChange> {
+    value.as_object()?;
+    Some(PlannedChange {
+        plugin: required_str(value, "plugin")?,
+        kind: required_str(value, "kind")?,
+        action: required_str(value, "action")?,
+        fields: string_list(value, "fields")?,
+        cache: required_str(value, "cache")?,
+    })
+}
+
+fn reload_outcome_from_value(value: &Value) -> Option<ReloadOutcome> {
+    value.as_object()?;
+    let changes = value
+        .get("changes")?
+        .as_array()?
+        .iter()
+        .map(planned_change_from_value)
+        .collect::<Option<Vec<_>>>()?;
+    Some(ReloadOutcome {
+        result: required_str(value, "result")?,
+        dry_run: required_bool(value, "dryRun")?,
+        generation: required_u64(value, "generation")?,
+        changes,
+        restart_required: string_list(value, "restartRequired")?,
+        message: nullable_str(value, "message")?,
+    })
+}
+
+/// `aa`/`ra` are 0/1 flags; any other value is malformed, not a truthy flag.
+fn explain_flag(value: &Value, key: &str) -> Option<u8> {
+    let flag = u8::try_from(required_u64(value, key)?).ok()?;
+    (flag <= 1).then_some(flag)
+}
+
+fn explain_sql_result_from_value(value: &Value) -> Option<ExplainSqlResult> {
+    value.as_object()?;
+    Some(ExplainSqlResult {
+        status: required_str(value, "status")?,
+        aa: explain_flag(value, "aa")?,
+        ra: explain_flag(value, "ra")?,
+    })
+}
+
+fn explain_sql_cache_from_value(value: &Value) -> Option<ExplainSqlCache> {
+    value.as_object()?;
+    let remaining_ttl_secs = match value.get("remaining_ttl_secs")? {
+        Value::Null => None,
+        other => Some(other.as_u64()?),
+    };
+    Some(ExplainSqlCache {
+        state: ExplainCacheState::parse(value.get("state")?.as_str()?)?,
+        remaining_ttl_secs,
+    })
+}
+
+fn explain_sql_from_value(value: &Value) -> Option<ExplainSql> {
+    value.as_object()?;
+    let mode = match value.get("mode")? {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        _ => return None,
+    };
+    let cache = match value.get("cache")? {
+        Value::Null => None,
+        object => Some(explain_sql_cache_from_value(object)?),
+    };
+    let soa_serial = match value.get("soa_serial")? {
+        Value::Null => None,
+        other => Some(u32::try_from(other.as_u64()?).ok()?),
+    };
+    let result = match value.get("result")? {
+        Value::Null => None,
+        object => Some(explain_sql_result_from_value(object)?),
+    };
+    Some(ExplainSql {
+        mode,
+        cache,
+        soa_serial,
+        result,
+    })
+}
+
+fn explain_route_from_value(value: &Value) -> Option<ExplainRoute> {
+    value.as_object()?;
+    let plugin = required_str(value, "plugin")?;
+    let kind = required_str(value, "kind")?;
+    let matched_zone = nullable_str(value, "matched_zone")?;
+    let authoritative = match value.get("authoritative")? {
+        Value::Null => None,
+        Value::Bool(flag) => Some(*flag),
+        _ => return None,
+    };
+    if kind == "sql" {
+        let sql = explain_sql_from_value(value.get("sql")?)?;
+        Some(ExplainRoute {
+            plugin,
+            kind,
+            matched_zone,
+            authoritative,
+            sql: Some(sql),
+            cache_inspectable: None,
+            reason: None,
+        })
+    } else {
+        let detail = value.get(&kind).or_else(|| value.get("unknown"))?;
+        detail.as_object()?;
+        Some(ExplainRoute {
+            plugin,
+            kind,
+            matched_zone,
+            authoritative,
+            sql: None,
+            cache_inspectable: Some(required_bool(detail, "cache_inspectable")?),
+            reason: Some(required_str(detail, "reason")?),
+        })
+    }
+}
+
+fn explain_resolution_from_value(value: &Value) -> Option<ExplainResolution> {
+    value.as_object()?;
+    Some(ExplainResolution {
+        status: required_str(value, "status")?,
+        aa: explain_flag(value, "aa")?,
+        ra: explain_flag(value, "ra")?,
+        answered_by: nullable_str(value, "answered_by")?,
+        answers: u16::try_from(required_u64(value, "answers")?).ok()?,
+    })
+}
+
+fn explain_result_from_value(value: &Value) -> Option<ExplainResult> {
+    value.as_object()?;
+    let query = value.get("query")?;
+    query.as_object()?;
+    let acl = value.get("acl")?;
+    acl.as_object()?;
+    let decision = match required_str(acl, "decision")?.as_str() {
+        "allow" => ExplainDecision::Allow,
+        "deny" => ExplainDecision::Deny,
+        _ => return None,
+    };
+    let action = match acl.get("action")? {
+        Value::Null => None,
+        Value::String(action) => Some(match action.as_str() {
+            "refuse" => ExplainAclAction::Refuse,
+            "drop" => ExplainAclAction::Drop,
+            _ => return None,
+        }),
+        _ => return None,
+    };
+    let xdp = value.get("xdp")?;
+    xdp.as_object()?;
+    let route = match value.get("route")? {
+        Value::Null => None,
+        object => Some(explain_route_from_value(object)?),
+    };
+    let resolution = match value.get("resolution")? {
+        Value::Null => None,
+        object => Some(explain_resolution_from_value(object)?),
+    };
+    Some(ExplainResult {
+        query: ExplainQueryEcho {
+            name: required_str(query, "name")?,
+            record_type: required_str(query, "type")?,
+            client_ip: required_str(query, "client_ip")?,
+        },
+        view: required_str(value, "view")?,
+        acl: ExplainAcl { decision, action },
+        xdp: ExplainXdp {
+            enabled: required_bool(xdp, "enabled")?,
+        },
+        route,
+        resolution,
+        reason: nullable_str(value, "reason")?,
     })
 }
 
@@ -805,5 +1156,22 @@ mod tests {
         let mut mistyped_list = valid.clone();
         mistyped_list["policy"]["deny"] = json!("203.0.113.0/24");
         assert!(acl_state_from_value(&mistyped_list).is_none());
+    }
+
+    #[test]
+    fn optional_string_list_tolerates_missing_but_rejects_mistyped() {
+        assert_eq!(optional_string_list(&json!({}), "overrides"), Some(vec![]));
+        assert_eq!(
+            optional_string_list(&json!({ "overrides": ["acl"] }), "overrides"),
+            Some(vec!["acl".to_string()])
+        );
+        assert_eq!(
+            optional_string_list(&json!({ "overrides": "acl" }), "overrides"),
+            None
+        );
+        assert_eq!(
+            optional_string_list(&json!({ "overrides": [1] }), "overrides"),
+            None
+        );
     }
 }

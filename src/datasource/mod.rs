@@ -4,9 +4,10 @@ pub mod mcp;
 pub mod openobserve;
 
 use crate::domain::{
-    AclChange, AclState, CacheFlush, CacheFlushResult, FailureDetail, FailureFilter, FailureGroup,
-    Instance, InstanceDetail, InstanceIdentity, LogLevelChange, LogLevelState, MatchQuality,
-    MatchedInstance, Overview, Range, SeenInstance, Window, WindowMetrics,
+    AclChange, AclState, CacheFlush, CacheFlushResult, ExplainQuery, ExplainResult, FailureDetail,
+    FailureFilter, FailureGroup, Instance, InstanceDetail, InstanceIdentity, LogLevelChange,
+    LogLevelState, MatchQuality, MatchedInstance, Overview, Range, ReloadOutcome, ReloadRequest,
+    RrlChange, RrlState, SeenInstance, Window, WindowMetrics,
 };
 use crate::error::DataError;
 use async_trait::async_trait;
@@ -148,4 +149,26 @@ pub trait InstanceControl: Send + Sync {
     /// Replace or restore the instance's runtime ACL policy. `id` must be the
     /// exact instance id, as for [`InstanceControl::set_log_level`].
     async fn set_acl(&self, id: &str, change: AclChange) -> Result<AclState, DataError>;
+
+    /// Replace or restore the instance's runtime Response Rate Limiting
+    /// policy. `id` must be the exact instance id, as for
+    /// [`InstanceControl::set_log_level`].
+    async fn set_rrl(&self, id: &str, change: RrlChange) -> Result<RrlState, DataError>;
+
+    /// Re-read the instance's configuration source, or dry-run its validation
+    /// and field plan. `id` must be the exact instance id.
+    async fn reload_config(
+        &self,
+        id: &str,
+        request: ReloadRequest,
+    ) -> Result<ReloadOutcome, DataError>;
+
+    /// Diagnose how one hypothetical query would be handled. `resolve = true`
+    /// performs a real admin resolution that may write caches. `id` must be
+    /// the exact instance id.
+    async fn explain_query(
+        &self,
+        id: &str,
+        query: ExplainQuery,
+    ) -> Result<ExplainResult, DataError>;
 }

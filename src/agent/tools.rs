@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    AclChange, AclPolicy, CacheFlush, FailureFilter, FlushStrategy, LogLevelChange, Range,
-    host_filter,
+    AclChange, AclPolicy, CacheFlush, ExplainQuery, FailureFilter, FlushStrategy, LogLevelChange,
+    Range, ReloadRequest, RrlChange, RrlPolicy, host_filter,
 };
 use crate::error::DataError;
 use crate::service::ConsoleService;
@@ -102,6 +102,9 @@ pub struct InstanceCacheFlushArgs {
     /// `clear` (default) drops entries; `refresh` re-resolves the names and
     /// overwrites the cached answers; requires `names`.
     pub strategy: Option<FlushStrategy>,
+    /// View a refresh resolves through; only valid with `strategy=refresh`,
+    /// defaults to `default` on the instance.
+    pub view: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -114,6 +117,44 @@ pub struct InstanceAclArgs {
     /// Restore the policy the process started with; mutually exclusive with
     /// `policy`.
     pub reset: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceRrlArgs {
+    pub instance_id: String,
+    /// Full replacement policy; mutually exclusive with `reset`. Read the
+    /// current one from `get_instance_detail`'s runtime.rrl first.
+    pub policy: Option<RrlPolicy>,
+    /// Restore the policy the process started with; mutually exclusive with
+    /// `policy`.
+    pub reset: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceReloadArgs {
+    pub instance_id: String,
+    /// Validate and describe the candidate without applying it.
+    pub dry_run: Option<bool>,
+    /// Fail before acting when the running generation differs; read the
+    /// current generation from `get_instance_detail`'s reload.
+    pub expected_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceExplainArgs {
+    pub instance_id: String,
+    /// Query name, normalized to a canonical FQDN by the instance.
+    pub name: String,
+    /// Record type such as `A`, `AAAA` or `TXT`.
+    pub record_type: String,
+    /// Simulated client address used for view and ACL selection.
+    pub client_ip: String,
+    /// Perform a real admin resolution and populate `resolution`; may write
+    /// caches. Defaults to false.
+    pub resolve: Option<bool>,
 }
 
 pub struct ConsoleTools {
@@ -193,8 +234,14 @@ pub async fn flush_instance_cache(
     service: &ConsoleService,
     args: InstanceCacheFlushArgs,
 ) -> Result<Value, DataError> {
-    let flush = CacheFlush::from_parts(args.names, args.all, args.record_types, args.strategy)
-        .map_err(DataError::Invalid)?;
+    let flush = CacheFlush::from_parts(
+        args.names,
+        args.all,
+        args.record_types,
+        args.strategy,
+        args.view,
+    )
+    .map_err(DataError::Invalid)?;
     let result = service.flush_cache(&args.instance_id, flush).await?;
     serde_json::to_value(result).map_err(|error| DataError::Invalid(error.to_string()))
 }
@@ -206,6 +253,42 @@ pub async fn set_instance_acl(
     let change = AclChange::from_parts(args.policy, args.reset).map_err(DataError::Invalid)?;
     let state = service.set_acl(&args.instance_id, change).await?;
     serde_json::to_value(state).map_err(|error| DataError::Invalid(error.to_string()))
+}
+
+pub async fn set_instance_rrl(
+    service: &ConsoleService,
+    args: InstanceRrlArgs,
+) -> Result<Value, DataError> {
+    let change = RrlChange::from_parts(args.policy, args.reset).map_err(DataError::Invalid)?;
+    let state = service.set_rrl(&args.instance_id, change).await?;
+    serde_json::to_value(state).map_err(|error| DataError::Invalid(error.to_string()))
+}
+
+pub async fn reload_instance_config(
+    service: &ConsoleService,
+    args: InstanceReloadArgs,
+) -> Result<Value, DataError> {
+    let request = ReloadRequest {
+        dry_run: args.dry_run.unwrap_or(false),
+        expected_generation: args.expected_generation,
+    };
+    let outcome = service.reload_config(&args.instance_id, request).await?;
+    serde_json::to_value(outcome).map_err(|error| DataError::Invalid(error.to_string()))
+}
+
+pub async fn explain_instance_query(
+    service: &ConsoleService,
+    args: InstanceExplainArgs,
+) -> Result<Value, DataError> {
+    let query = ExplainQuery::new(
+        args.name,
+        args.record_type,
+        args.client_ip,
+        args.resolve.unwrap_or(false),
+    )
+    .map_err(DataError::Invalid)?;
+    let result = service.explain_query(&args.instance_id, query).await?;
+    serde_json::to_value(result).map_err(|error| DataError::Invalid(error.to_string()))
 }
 
 pub fn build_tools(service: Arc<ConsoleService>) -> Vec<Arc<dyn Tool>> {
@@ -258,7 +341,7 @@ pub fn build_tools(service: Arc<ConsoleService>) -> Vec<Arc<dyn Tool>> {
         Arc::new(
             StatefulTool::new(
                 "get_instance_detail",
-                "Return one instance's pid, status, uptime, protocols, plugins, redacted TOML config and live runtime signals (Nacos cache/push freshness, XDP fast path state). Pass the same from/to or windowMinutes the operator is looking at. from/to are epoch milliseconds; a bracket shorter than 5 minutes or longer than 7 days (10080 minutes), with a start at or after its end, or ending more than 60 seconds in the future is rejected, never clamped.",
+                "Return one instance's pid, status, uptime, protocols, plugins, redacted TOML config with its runtime overrides, live runtime signals (Nacos subscriptions, SQL zones, recursive reachability, config delivery, XDP fast path state), the current log filters, effective ACL/RRL policies with their counters, and configuration reload status. Pass the same from/to or windowMinutes the operator is looking at. from/to are epoch milliseconds; a bracket shorter than 5 minutes or longer than 7 days (10080 minutes), with a start at or after its end, or ending more than 60 seconds in the future is rejected, never clamped.",
                 state.clone(),
                 tool_instance_detail,
             )
@@ -284,7 +367,7 @@ pub fn build_tools(service: Arc<ConsoleService>) -> Vec<Arc<dyn Tool>> {
         tools.push(Arc::new(
             StatefulTool::new(
                 "flush_instance_cache",
-                "Purge one doggy-dns instance's DNS response caches (XDP entries and forward/native resolver caches). Call only when the operator explicitly asks to flush or refresh cached answers. instanceId must be the exact id reported by list_instances or get_instance_detail (for example \"host-pid\"), not the host. Pass exactly one of names or all, never both, never neither: names lists the zones to purge; all=true purges every entry in every layer. strategy=clear (default) drops entries; strategy=refresh re-resolves every (name, type) through the server so fresh answers are cached, and therefore requires names; refresh leaves a name's old entry in place when re-resolution fails, and each name's resolution comes back in `refreshed` with its `status` (NOERROR, NODATA, NXDOMAIN, SERVFAIL, ...), an `answers` count and the `records` (data + ttl) it resolved to. record_types defaults to A, AAAA and is only valid with names. The answer reports xdp.entriesRemoved (null when the xdp layer did not run), the flushed resolver labels and the refreshed rows; restate those numbers and statuses, do not claim the cache is empty beyond what they show.",
+                "Purge one doggy-dns instance's DNS response caches (lazy SQL, native, forward and XDP entries across views; a full flush also includes recursive caches). Call only when the operator explicitly asks to flush or refresh cached answers. instanceId must be the exact id reported by list_instances or get_instance_detail (for example \"host-pid\"), not the host. Pass exactly one of names or all, never both, never neither: names lists the zones to purge; all=true purges every entry in every layer. strategy=clear (default) drops entries; strategy=refresh re-resolves every (name, type) through the server so fresh answers are cached, bypasses ACL and RRL, and therefore requires names; refresh leaves a name's old entry in place when re-resolution fails, and each name's resolution comes back in `refreshed` with its `status` (NOERROR, NODATA, NXDOMAIN, SERVFAIL, ...), an `answers` count and the `records` (data + ttl) it resolved to. record_types defaults to A, AAAA and is only valid with names. view belongs to refresh only (clears and full flushes touch no view), defaults to `default`, and is echoed back. The answer reports view (null for clear/all), xdp.entriesRemoved (null when the xdp layer did not run), the flushed resolver labels and the refreshed rows; restate those numbers and statuses, do not claim the cache is empty beyond what they show.",
                 state.clone(),
                 tool_flush_instance_cache,
             )
@@ -300,6 +383,39 @@ pub fn build_tools(service: Arc<ConsoleService>) -> Vec<Arc<dyn Tool>> {
                 tool_set_instance_acl,
             )
             .with_parameters_schema::<InstanceAclArgs>()
+            .with_read_only(false)
+            .with_concurrency_safe(false),
+        ));
+        tools.push(Arc::new(
+            StatefulTool::new(
+                "set_instance_rrl",
+                "Replace or restore one doggy-dns instance's runtime Response Rate Limiting (RRL) policy. Call only when the operator explicitly asks to change rate limiting; read the current policy and counters from get_instance_detail's runtime.rrl first, and restate the policy you are applying. instanceId must be the exact id reported by list_instances or get_instance_detail (for example \"host-pid\"), not the host. Pass exactly one of policy or reset=true. policy replaces the whole policy: enabled toggles enforcement; positive_per_second, nodata_per_second, nxdomain_per_second, referral_per_second, errors_per_second, all_per_second and bytes_per_second are per-client-prefix rates where 0 means unlimited; window_secs is the bucket capacity (must be greater than 0); slip 0 drops every over-limit response while N truncates every Nth; ipv4_prefix_len and ipv6_prefix_len default to 24 and 56; log_only counts without suppressing; exempt_clients are never-limited CIDRs; max_table_size bounds the userspace prefix table. Missing fields fall back to the instance defaults, including enabled=false, so send the whole policy you mean. The change applies to the next query, is idempotent, does not survive a restart and does not modify the configuration file. The answer reports the effective policy and the process-lifetime candidates/exempt/overLimit/dropped/truncated/logged counters; restate those, do not claim more than they show.",
+                state.clone(),
+                tool_set_instance_rrl,
+            )
+            .with_parameters_schema::<InstanceRrlArgs>()
+            .with_read_only(false)
+            .with_concurrency_safe(false),
+        ));
+        tools.push(Arc::new(
+            StatefulTool::new(
+                "reload_instance_config",
+                "Re-read and apply one doggy-dns instance's configuration source, or with dryRun=true validate it and return the field plan without changing running state. Call only when the operator explicitly asks to reload or validate the instance configuration; read get_instance_detail's reload status first and restate the generation you are acting on. instanceId must be the exact id reported by list_instances or get_instance_detail (for example \"host-pid\"), not the host. expectedGeneration fails before acting when the running generation differs, and a change during preparation returns result \"superseded\". The answer reports result (planned, applied, unchanged, rejected, failed, restart_required or superseded), dryRun, generation, changes (plugin/kind/action/fields/cache), restartRequired and an optional message; a dry run never updates lastResult, and nothing is written to disk beyond the instance's own last-known-good file on an applied reload.",
+                state.clone(),
+                tool_reload_instance_config,
+            )
+            .with_parameters_schema::<InstanceReloadArgs>()
+            .with_read_only(false)
+            .with_concurrency_safe(false),
+        ));
+        tools.push(Arc::new(
+            StatefulTool::new(
+                "explain_instance_query",
+                "Explain how one hypothetical DNS query would be handled by one doggy-dns instance: the selected view, ACL verdict, XDP fast-path state, the first matching plugin/zone and SQL cache detail. Use it when the operator asks how a name resolves or why it is refused, without sending a real query; resolve=true performs a real admin resolution that bypasses ACL and RRL and may populate plugin caches. instanceId must be the exact id reported by list_instances or get_instance_detail (for example \"host-pid\"), not the host. name, recordType (e.g. A, AAAA, TXT) and clientIp are required; resolve defaults to false. The answer is nested: query, view, acl (decision allow|deny, action refuse|drop|null), xdp.enabled, route (plugin, kind, matchedZone, authoritative, sql with mode/cache/soaSerial/result, or cacheInspectable and reason for non-SQL kinds) or null, resolution (status, aa, ra, answeredBy, answers) or null, and a top-level reason for a missing route or SQL detail; restate the real fields, do not guess.",
+                state.clone(),
+                tool_explain_instance_query,
+            )
+            .with_parameters_schema::<InstanceExplainArgs>()
             .with_read_only(false)
             .with_concurrency_safe(false),
         ));
@@ -384,6 +500,37 @@ async fn tool_set_instance_acl(
 ) -> Result<Value, AdkError> {
     let args = parse(args)?;
     set_instance_acl(&state.service, args).await.map_err(to_adk)
+}
+
+async fn tool_set_instance_rrl(
+    state: Arc<ConsoleTools>,
+    _ctx: Arc<dyn ToolContext>,
+    args: Value,
+) -> Result<Value, AdkError> {
+    let args = parse(args)?;
+    set_instance_rrl(&state.service, args).await.map_err(to_adk)
+}
+
+async fn tool_reload_instance_config(
+    state: Arc<ConsoleTools>,
+    _ctx: Arc<dyn ToolContext>,
+    args: Value,
+) -> Result<Value, AdkError> {
+    let args = parse(args)?;
+    reload_instance_config(&state.service, args)
+        .await
+        .map_err(to_adk)
+}
+
+async fn tool_explain_instance_query(
+    state: Arc<ConsoleTools>,
+    _ctx: Arc<dyn ToolContext>,
+    args: Value,
+) -> Result<Value, AdkError> {
+    let args = parse(args)?;
+    explain_instance_query(&state.service, args)
+        .await
+        .map_err(to_adk)
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, AdkError> {
